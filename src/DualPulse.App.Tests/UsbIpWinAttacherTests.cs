@@ -91,4 +91,16 @@ public sealed class UsbIpWinAttacherTests : IDisposable
 
 		Assert.Throws<UsbIpException>(() => attacher.Attach(3240, "1-1"));
 	}
+
+	[Fact]
+	public void DuringWindowsShutdown_DetachIsNoOp_AndAttachDoesNotLaunchTool()
+	{
+		// Using a nonexistent path proves usbip.exe is never launched when the session is shutting down.
+		UsbIpWinAttacher attacher = new(() => Path.Combine(root, "missing", "usbip.exe"), () => true);
+
+		attacher.Detach(1);
+
+		UsbIpException error = Assert.Throws<UsbIpException>(() => attacher.Attach(3240, "1-1"));
+		Assert.Contains("shutting down", error.Message, StringComparison.OrdinalIgnoreCase);
+	}
 }
