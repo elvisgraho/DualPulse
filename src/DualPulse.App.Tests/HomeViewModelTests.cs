@@ -230,6 +230,12 @@ public sealed class HomeViewModelTests : IDisposable
 		emulation.Status = EmulationStatus.DriverMissing;
 		home.Refresh();
 		Assert.Equal("Driver missing", home.EmulationText);
+		emulation.Status = EmulationStatus.Reconnecting;
+		home.Refresh();
+		Assert.Equal("Reconnecting", home.EmulationText);
+		emulation.Status = EmulationStatus.Failed;
+		home.Refresh();
+		Assert.Equal("Emulation failed", home.EmulationText);
 
 		emulation.Status = EmulationStatus.Off;
 		settings.Update(s => s with { Emulation = null });

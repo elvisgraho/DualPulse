@@ -14,6 +14,8 @@ public sealed class UsbIpServer(int port = 0) : IDisposable
 
 	private readonly Dictionary<string, IUsbIpDevice> devices = [];
 
+	private readonly HashSet<string> imported = [];
+
 	private readonly CancellationTokenSource stopping = new();
 
 	private readonly object gate = new();
@@ -24,6 +26,9 @@ public sealed class UsbIpServer(int port = 0) : IDisposable
 	public event Action<string>? Imported;
 
 	public event Action<string>? Released;
+
+	// Report transfer errors separately from an orderly host disconnect.
+	public event Action<Exception>? TransferFailed;
 
 	public void Add(IUsbIpDevice device)
 	{
@@ -74,10 +79,12 @@ public sealed class UsbIpServer(int port = 0) : IDisposable
 	{
 		using (client)
 		{
-			client.NoDelay = true;
-			NetworkStream stream = client.GetStream();
 			try
 			{
+				client.NoDelay = true;
+				// Completions can run on the controller read thread. A stalled host cannot hold it forever.
+				client.SendTimeout = 2000;
+				NetworkStream stream = client.GetStream();
 				UsbIpOperation? operation = await UsbIpProtocol.ReadOperationAsync(stream, stopping.Token).ConfigureAwait(false);
 				if (operation?.Code == UsbIpProtocol.RequestDeviceList)
 				{
@@ -97,25 +104,44 @@ public sealed class UsbIpServer(int port = 0) : IDisposable
 				IUsbIpDevice? device = null;
 				lock (gate)
 				{
-					if (busId != null)
+					// A second connection must never drain input or detach the first host's device.
+					if (busId != null && devices.TryGetValue(busId, out IUsbIpDevice? available) && imported.Add(busId))
 					{
-						devices.TryGetValue(busId, out device);
+						device = available;
 					}
 				}
-				UsbIpProtocol.WriteImportReply(stream, device?.Export);
 				if (device == null)
 				{
+					UsbIpProtocol.WriteImportReply(stream, null);
 					return;
 				}
-				Imported?.Invoke(busId!);
 				try
 				{
+					UsbIpProtocol.WriteImportReply(stream, device.Export);
+					Imported?.Invoke(busId!);
 					await CarryUrbsAsync(stream, device).ConfigureAwait(false);
+				}
+				catch (Exception error) when (error is IOException or SocketException or InvalidDataException)
+				{
+					if (!stopping.IsCancellationRequested)
+					{
+						TransferFailed?.Invoke(error);
+					}
 				}
 				finally
 				{
-					device.Detached();
-					Released?.Invoke(busId!);
+					try
+					{
+						device.Detached();
+					}
+					finally
+					{
+						lock (gate)
+						{
+							imported.Remove(busId!);
+						}
+						Released?.Invoke(busId!);
+					}
 				}
 			}
 			catch (Exception error) when (error is IOException or SocketException or ObjectDisposedException or OperationCanceledException or InvalidDataException)
@@ -130,10 +156,11 @@ public sealed class UsbIpServer(int port = 0) : IDisposable
 	private async Task CarryUrbsAsync(NetworkStream stream, IUsbIpDevice device)
 	{
 		object writeGate = new();
-		HashSet<uint> inFlight = [];
+		Dictionary<uint, UrbSubmit> inFlight = [];
+		byte[] header = new byte[UsbIpProtocol.HeaderLength];
 		while (true)
 		{
-			UrbCommand? command = await UsbIpProtocol.ReadCommandAsync(stream, stopping.Token).ConfigureAwait(false);
+			UrbCommand? command = await UsbIpProtocol.ReadCommandAsync(stream, header, stopping.Token).ConfigureAwait(false);
 			switch (command)
 			{
 			case null:
@@ -141,22 +168,33 @@ public sealed class UsbIpServer(int port = 0) : IDisposable
 			case UrbSubmit submit:
 				lock (writeGate)
 				{
-					inFlight.Add(submit.Seqnum);
+					if (!inFlight.TryAdd(submit.Seqnum, submit))
+					{
+						throw new InvalidDataException("Duplicate USB/IP transfer number.");
+					}
 				}
 				device.Submit(submit, result =>
 				{
 					lock (writeGate)
 					{
-						if (!inFlight.Remove(submit.Seqnum))
+						// A cancelled transfer can finish after the number has been reused.
+						if (!inFlight.TryGetValue(submit.Seqnum, out UrbSubmit? pending) || !ReferenceEquals(pending, submit))
 						{
 							return;
 						}
+						inFlight.Remove(submit.Seqnum);
 						try
 						{
 							UsbIpProtocol.WriteReturnSubmit(stream, submit, result);
 						}
 						catch (Exception error) when (error is IOException or ObjectDisposedException)
 						{
+							// A partial response leaves the stream out of sync. Wake the reader to release the pad.
+							stream.Dispose();
+							if (error is IOException && !stopping.IsCancellationRequested)
+							{
+								TransferFailed?.Invoke(error);
+							}
 						}
 					}
 				});

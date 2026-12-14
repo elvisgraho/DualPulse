@@ -2,6 +2,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Time.Testing;
 using DualPulse.App.Services;
 using DualPulse.Core.Devices;
+using DualPulse.Core.Protocol;
 using DualPulse.Core.Tests;
 using Xunit;
 
@@ -141,6 +142,18 @@ public sealed class RumbleServiceTests : IDisposable
 		Assert.Equal(((byte)0, (byte)0), Motors);
 		Assert.Equal(((byte)200, (byte)100), rumble.Levels);
 		TestReports.WaitUntil(() => device.Latest.Writes.Any(w => w[0] == 0x32));
+	}
+
+	[Fact]
+	public async Task Bluetooth_SwitchingToMotors_StopsTheHapticWaveform()
+	{
+		await ConnectBluetoothAsync();
+		rumble.SetGameRumble(200, 100);
+
+		settings.Update(s => s with { Rumble = new RumbleSettings(BluetoothHaptics: false) });
+
+		Assert.Equal(((byte)200, (byte)100), Motors);
+		Assert.False(controller.Session!.HapticMixer.Fill(new sbyte[HapticsReport.Frames], new sbyte[HapticsReport.Frames]));
 	}
 
 	[Fact]

@@ -14,8 +14,7 @@ public sealed class GameOutput
 	// Flag byte (0, 1 or 38 in the common block), bit, and the bytes that bit makes valid.
 	private static readonly (int Flag, byte Bit, int Start, int Length)[] Groups =
 	[
-		(0, 0x01, 2, 2), // motors (compatible vibration)
-		(0, 0x02, 2, 2), // motors (haptics select)
+		(0, 0x03, 2, 2), // either motor flag makes the same pair of bytes valid
 		(0, 0x04, 10, 11), // right trigger effect
 		(0, 0x08, 21, 11), // left trigger effect
 		(0, 0x10, 4, 1), // headphone volume
@@ -37,7 +36,7 @@ public sealed class GameOutput
 	private const byte SpeakerRoute = 0x30;
 
 	// Both trigger effects (flag0).
-	private const byte TriggerFlags = 0x0C;
+	internal const byte TriggerFlags = 0x0C;
 
 	// Mute LED, lightbar colour and player LEDs (flag1); LED brightness and lightbar setup (flag 2).
 	private const byte LightFlags1 = 0x01 | 0x04 | 0x10;
@@ -119,10 +118,12 @@ public sealed class GameOutput
 		}
 		lock (gate)
 		{
-			byte[] send = block[..OutputState.CommonBlockLength];
+			// Games often repeat the same block every frame. Only allocate a snapshot when it changes.
+			Span<byte> send = stackalloc byte[OutputState.CommonBlockLength];
+			block.AsSpan(0, send.Length).CopyTo(send);
 			foreach ((int flag, byte bit, int start, int length) in Groups)
 			{
-				Span<byte> field = send.AsSpan(start, length);
+				Span<byte> field = send.Slice(start, length);
 				if ((block[flag] & bit) != 0)
 				{
 					field.CopyTo(merged.AsSpan(start, length));
@@ -142,12 +143,12 @@ public sealed class GameOutput
 			{
 				motors = (block[3], block[2]);
 			}
-			if (lastSent != null && send.AsSpan().SequenceEqual(lastSent))
+			if (lastSent != null && send.SequenceEqual(lastSent))
 			{
 				return null;
 			}
-			lastSent = send;
-			return send;
+			lastSent = send.ToArray();
+			return lastSent;
 		}
 	}
 }

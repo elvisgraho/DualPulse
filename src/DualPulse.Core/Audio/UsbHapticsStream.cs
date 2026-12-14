@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace DualPulse.Core.Audio;
 
 // Haptic frames (3 kHz, 8-bit, left and right) as the controller's own USB sound device wants them on a cable:
@@ -24,6 +26,23 @@ public sealed class UsbHapticsStream
 			pending.Add((short)(previous.Right + (next.Right - previous.Right) * i / Upsample));
 		}
 		previous = next;
+	}
+
+	// The output consumes the samples synchronously. Reuse the buffer instead of copying 384 kB/s.
+	public void WriteTo(IControllerAudioStream stream)
+	{
+		if (pending.Count == 0)
+		{
+			return;
+		}
+		try
+		{
+			stream.Write(CollectionsMarshal.AsSpan(pending), Channels);
+		}
+		finally
+		{
+			pending.Clear();
+		}
 	}
 
 	// Everything pushed since the last drain, interleaved for a 4-channel stream.

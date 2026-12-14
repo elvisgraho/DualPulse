@@ -77,6 +77,12 @@ public sealed class ControllerManager : IDisposable
 			// DualPulse's own virtual DualSense is never a candidate.
 			IReadOnlyList<HidDeviceInfo> devices = [.. transport.Enumerate().Where(d => !ControllerDiscovery.IsOwnVirtual(d))];
 			LogPresenceChange(devices);
+			if (lastFailedPath != null && devices.All(d => d.Path != lastFailedPath))
+			{
+				failedUntil.Remove(lastFailedPath);
+				lastFailedPath = null;
+				OpenError = null;
+			}
 			string? preferredPath = ChooseCandidate(devices, now, skipRecentlyFailed: Current != null);
 			if (Current != null)
 			{
@@ -179,7 +185,7 @@ public sealed class ControllerManager : IDisposable
 		{
 			session.Dispose();
 			failedUntil[path] = now + FailedPathCooldown;
-			OpenError = exception.Message;
+			OpenError = Current == null ? exception.Message : null;
 			// One warning per device until it opens; repeats only at debug level.
 			if (lastFailedPath != path)
 			{

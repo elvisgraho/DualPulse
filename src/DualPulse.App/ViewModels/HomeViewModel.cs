@@ -60,9 +60,7 @@ public sealed partial class HomeViewModel : ObservableObject
 	// The controller type the tray's emulation switch goes back to after turning emulation off.
 	private PadKind lastEmulation = PadKind.Xbox360;
 
-	private InputSnapshot? lastPosted;
-
-	private int samplePending;
+	private bool samplePending;
 
 	private readonly object sampleGate = new();
 
@@ -184,8 +182,7 @@ public sealed partial class HomeViewModel : ObservableObject
 	// PC control: the controller drives the mouse and keyboard (also switched with PS+Options).
 	public bool PcControlOn => pcControl?.IsActive == true;
 
-	[ObservableProperty]
-	public partial InputSnapshot? Snapshot { get; private set; }
+	public InputSnapshot? Snapshot { get; private set; }
 
 	// Null when the triggers were customised on the Triggers page (the box then shows "Custom").
 	public TriggerPreset? SelectedTriggerPreset
@@ -208,12 +205,18 @@ public sealed partial class HomeViewModel : ObservableObject
 		ShowSteamInput = steamInput?.Active == true;
 		SteamInputText = $"Steam Input is on for {steamInput?.Game?.Name ?? "this game"}. It can take your triggers and lights.";
 		_ = DeviceInfo?.LoadAsync();
-		EmulationText = emulation.Status == EmulationStatus.DriverMissing ? "Driver missing" : settings.Current.Emulation switch
+		EmulationText = emulation.Status switch
 		{
-			PadKind.Xbox360 => "Xbox 360",
-			PadKind.DualShock4 => "DualShock 4",
-			PadKind.DualSense => "DualSense",
-			_ => "Native"
+			EmulationStatus.Reconnecting => "Reconnecting",
+			EmulationStatus.Failed => "Emulation failed",
+			EmulationStatus.DriverMissing => "Driver missing",
+			_ => settings.Current.Emulation switch
+			{
+				PadKind.Xbox360 => "Xbox 360",
+				PadKind.DualShock4 => "DualShock 4",
+				PadKind.DualSense => "DualSense",
+				_ => "Native"
+			}
 		};
 		if (session == null)
 		{
@@ -224,7 +227,7 @@ public sealed partial class HomeViewModel : ObservableObject
 			DeviceSummary = "";
 			TrayToolTip = "DualPulse - not connected";
 			TrayStatus = ConnectionText;
-			Snapshot = null;
+			SampleInput();
 		}
 		else
 		{
@@ -246,15 +249,20 @@ public sealed partial class HomeViewModel : ObservableObject
 	// sensors, the timestamp and stick noise change in every report and would otherwise redraw at the display rate.
 	public void SampleInput()
 	{
-		// The app only calls this on the UI thread; the lock keeps callers without a UI context (tests) consistent.
+		// A queued update can sample a later report than the one that requested it.
+		// Compare future input against what was actually drawn, including a reset on disconnect.
 		lock (sampleGate)
 		{
+			samplePending = false;
 			InputSnapshot? latest = controller.Session?.Latest;
-			if (VisiblyDifferent(latest, Snapshot))
+			if (!VisiblyDifferent(latest, Snapshot))
 			{
-				Snapshot = latest;
+				return;
 			}
+			Snapshot = latest;
 		}
+		// Never hold up the controller reader while the UI processes the change.
+		OnPropertyChanged(nameof(Snapshot));
 	}
 
 	// Emulation off means native mode; on returns to the controller type used before.
@@ -303,16 +311,15 @@ public sealed partial class HomeViewModel : ObservableObject
 	// Read thread.
 	private void OnInput(InputSnapshot snapshot)
 	{
-		if (!VisiblyDifferent(snapshot, lastPosted) || Interlocked.Exchange(ref samplePending, 1) == 1)
+		lock (sampleGate)
 		{
-			return;
+			if (samplePending || !VisiblyDifferent(snapshot, Snapshot))
+			{
+				return;
+			}
+			samplePending = true;
 		}
-		lastPosted = snapshot;
-		ui.Run(() =>
-		{
-			Volatile.Write(ref samplePending, 0);
-			SampleInput();
-		});
+		ui.Run(SampleInput);
 	}
 
 	private void OnBackgroundChange()

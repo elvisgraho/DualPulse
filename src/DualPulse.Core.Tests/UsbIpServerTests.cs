@@ -132,6 +132,24 @@ public sealed class UsbIpServerTests : IDisposable
 	}
 
 	[Fact]
+	public async Task SecondImport_IsRefused_WithoutInterruptingOriginalHost()
+	{
+		using NetworkStream first = await ImportAsync();
+		using NetworkStream other = await ConnectAsync();
+		byte[] busId = new byte[32];
+		Encoding.ASCII.GetBytes("1-1").CopyTo(busId, 0);
+		await other.WriteAsync(Operation(0x8003), Token);
+		await other.WriteAsync(busId, Token);
+		byte[] reply = await ReadAsync(other, 8);
+		Assert.Equal(1u, BinaryPrimitives.ReadUInt32BigEndian(reply.AsSpan(4)));
+
+		await first.WriteAsync(Submit(7, true, 4, 64), Token);
+		device.SetInput(new byte[64]);
+		byte[] response = await ReadAsync(first, 112);
+		Assert.Equal(7u, BinaryPrimitives.ReadUInt32BigEndian(response.AsSpan(4)));
+	}
+
+	[Fact]
 	public async Task Import_UnknownBusId_IsRefused()
 	{
 		using NetworkStream stream = await ConnectAsync();
@@ -143,6 +161,42 @@ public sealed class UsbIpServerTests : IDisposable
 		byte[] reply = await ReadAsync(stream, 8);
 
 		Assert.Equal(1u, BinaryPrimitives.ReadUInt32BigEndian(reply.AsSpan(4)));
+	}
+
+	[Fact]
+	public async Task BadTransfer_ReportsErrorAndReleasesDeviceForReconnection()
+	{
+		TaskCompletionSource<Exception> failed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+		TaskCompletionSource released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+		server.TransferFailed += error => failed.TrySetResult(error);
+		server.Released += _ => released.TrySetResult();
+		using NetworkStream first = await ImportAsync();
+		await first.WriteAsync(Submit(3, true, 4, -1), Token);
+		Assert.IsType<InvalidDataException>(await failed.Task.WaitAsync(TimeSpan.FromSeconds(5), Token));
+		await released.Task.WaitAsync(TimeSpan.FromSeconds(5), Token);
+		using NetworkStream second = await ImportAsync();
+	}
+
+	[Fact]
+	public async Task LateCompletion_CannotAnswerANewTransferWithTheSameNumber()
+	{
+		ClaimingDevice claiming = new();
+		server.Add(claiming);
+		using NetworkStream stream = await ImportAsync("2-1");
+		await stream.WriteAsync(Submit(7, true, 4, 64), Token);
+		await claiming.Submitted.Task.WaitAsync(TimeSpan.FromSeconds(5), Token);
+		byte[] unlink = new byte[48];
+		BinaryPrimitives.WriteUInt32BigEndian(unlink, 2);
+		BinaryPrimitives.WriteUInt32BigEndian(unlink.AsSpan(4), 8);
+		BinaryPrimitives.WriteUInt32BigEndian(unlink.AsSpan(20), 7);
+		await stream.WriteAsync(unlink, Token);
+		await ReadAsync(stream, 48);
+		await stream.WriteAsync(Submit(7, true, 4, 64), Token);
+		await claiming.Resubmitted.Task.WaitAsync(TimeSpan.FromSeconds(5), Token);
+		claiming.CompleteNow();
+		claiming.CompleteSecond();
+		byte[] response = await ReadAsync(stream, 112);
+		Assert.Equal(42, response[48]);
 	}
 
 	[Fact]
@@ -176,12 +230,22 @@ public sealed class UsbIpServerTests : IDisposable
 	{
 		private Action<UrbResult>? pending;
 
+		private Action<UrbResult>? second;
+
 		public TaskCompletionSource Submitted { get; } = new();
+
+		public TaskCompletionSource Resubmitted { get; } = new();
 
 		public UsbIpExport Export { get; } = new("/test/2-1", "2-1", 2, 1, UsbIpSpeed.Full, 0x1234, 0x5678, 0x0100, 0, 0, 0, 1, 1, [(3, 0, 0)]);
 
 		public void Submit(UrbSubmit urb, Action<UrbResult> complete)
 		{
+			if (pending != null)
+			{
+				second = complete;
+				Resubmitted.TrySetResult();
+				return;
+			}
 			pending = complete;
 			Submitted.TrySetResult();
 		}
@@ -193,5 +257,12 @@ public sealed class UsbIpServerTests : IDisposable
 		}
 
 		public void CompleteNow() => pending?.Invoke(UrbResult.Ok(new byte[64]));
+
+		public void CompleteSecond()
+		{
+			byte[] data = new byte[64];
+			data[0] = 42;
+			second?.Invoke(UrbResult.Ok(data));
+		}
 	}
 }

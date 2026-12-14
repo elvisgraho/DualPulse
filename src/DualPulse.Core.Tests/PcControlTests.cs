@@ -79,11 +79,11 @@ public sealed class PcControlTests
 	[Fact]
 	public void Release_LetsGoOfEverythingHeld()
 	{
-		Press(Buttons.Cross | Buttons.R2);
+		Press(Buttons.Cross | Buttons.R2 | Buttons.Touchpad, new TouchPoint(true, 1, 1500, 100));
 
 		control.Release(output);
 
-		Assert.Equal(["Enter down", "Left down", "Enter up", "Left up"], output.Events);
+		Assert.Equal(["Right down", "Enter down", "Left down", "Right up", "Enter up", "Left up"], output.Events);
 	}
 
 	[Fact]

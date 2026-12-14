@@ -133,7 +133,10 @@ public sealed class RumbleService : IRumbleService, IHostedService, IDisposable
 		{
 			gameLarge = 0;
 			gameSmall = 0;
-			ApplyMode(session);
+			testTimer?.Dispose();
+			testTimer = null;
+			test = null;
+			ApplyMotors();
 		}
 	}
 
@@ -141,10 +144,6 @@ public sealed class RumbleService : IRumbleService, IHostedService, IDisposable
 	{
 		lock (gate)
 		{
-			if (controller.Session is { } session)
-			{
-				ApplyMode(session);
-			}
 			ApplyMotors();
 		}
 	}
@@ -162,42 +161,27 @@ public sealed class RumbleService : IRumbleService, IHostedService, IDisposable
 			: (Scale(gameLarge, rumble), Scale(gameSmall, rumble));
 		Levels = (left, right);
 		OutputState output = session.Output;
-		if (UsesHaptics(session, rumble))
-		{
-			// The actuators belong to the haptics stream; report 0x31 carries no rumble.
-			if (!output.HapticsMode || output.LeftMotor != 0 || output.RightMotor != 0)
-			{
-				session.Apply(state => state with { HapticsMode = true, LeftMotor = 0, RightMotor = 0 });
-			}
-			session.SetHapticRumble(left, right);
-			return;
-		}
-		if (output.HapticsMode)
-		{
-			session.SetHapticRumble(0, 0);
-		}
-		if (output.HapticsMode || output.LeftMotor != left || output.RightMotor != right)
-		{
-			session.Apply(state => state with { HapticsMode = false, LeftMotor = left, RightMotor = right });
-		}
-	}
-
-	private static bool UsesHaptics(ControllerSession session, RumbleSettings rumble) =>
-		rumble.BluetoothHaptics && session.Transport == Transport.Bluetooth;
-
-	// Caller holds gate.
-	private void ApplyMode(ControllerSession session)
-	{
-		bool improved = settings.Current.EffectiveRumble.Mode switch
+		bool improved = rumble.Mode switch
 		{
 			RumbleMode.Classic => false,
 			RumbleMode.Improved => true,
 			_ => session.Firmware?.SupportsImprovedRumble ?? false
 		};
-		bool haptics = UsesHaptics(session, settings.Current.EffectiveRumble);
-		if (session.Output.ImprovedRumble != improved || session.Output.HapticsMode != haptics)
+		bool haptics = rumble.BluetoothHaptics && session.Transport == Transport.Bluetooth;
+		// Stop the old waveform before switching to motors. Publish the new mode and levels together.
+		if (output.HapticsMode && !haptics)
 		{
-			session.Apply(state => state with { ImprovedRumble = improved, HapticsMode = haptics });
+			session.SetHapticRumble(0, 0);
+		}
+		byte motorLeft = haptics ? (byte)0 : left;
+		byte motorRight = haptics ? (byte)0 : right;
+		if (output.ImprovedRumble != improved || output.HapticsMode != haptics || output.LeftMotor != motorLeft || output.RightMotor != motorRight)
+		{
+			session.Apply(state => state with { ImprovedRumble = improved, HapticsMode = haptics, LeftMotor = motorLeft, RightMotor = motorRight });
+		}
+		if (haptics)
+		{
+			session.SetHapticRumble(left, right);
 		}
 	}
 }

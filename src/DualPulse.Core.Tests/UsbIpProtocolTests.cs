@@ -123,6 +123,68 @@ public sealed class UsbIpProtocolTests
 	}
 
 	[Fact]
+	public async Task ReusingHeader_DoesNotChangeAnEarlierControlRequest()
+	{
+		byte[] setup = [0x80, 6, 0, 1, 0, 0, 18, 0];
+		byte[] header = new byte[UsbIpProtocol.HeaderLength];
+		MemoryStream stream = new([.. SubmitHeader(1, 1, 0, 18, setup: setup), .. SubmitHeader(2, 1, 4, 64, -1)]);
+		UrbSubmit first = Assert.IsType<UrbSubmit>(await UsbIpProtocol.ReadCommandAsync(stream, header, CancellationToken.None));
+		UrbSubmit second = Assert.IsType<UrbSubmit>(await UsbIpProtocol.ReadCommandAsync(stream, header, CancellationToken.None));
+		Assert.Equal(setup, first.Setup);
+		Assert.False(second.IsIsochronous);
+	}
+
+	[Theory]
+	[InlineData(-1, 0)]
+	[InlineData(1048577, 0)]
+	[InlineData(0, -2)]
+	[InlineData(0, 1025)]
+	public async Task Command_RejectsInvalidSizesBeforeReadingPayload(int bytes, int packets)
+	{
+		MemoryStream stream = new(SubmitHeader(1, 0, 1, bytes, packets));
+		await Assert.ThrowsAsync<InvalidDataException>(async () => await UsbIpProtocol.ReadCommandAsync(stream, CancellationToken.None));
+	}
+
+	[Theory]
+	[InlineData(-1, 4)]
+	[InlineData(0, -1)]
+	[InlineData(4, 5)]
+	public async Task Command_RejectsPacketOutsideBuffer(int offset, int size)
+	{
+		byte[] descriptor = new byte[16];
+		BinaryPrimitives.WriteInt32BigEndian(descriptor, offset);
+		BinaryPrimitives.WriteInt32BigEndian(descriptor.AsSpan(4), size);
+		MemoryStream stream = new([.. SubmitHeader(1, 1, 2, 8, 1), .. descriptor]);
+		await Assert.ThrowsAsync<InvalidDataException>(async () => await UsbIpProtocol.ReadCommandAsync(stream, CancellationToken.None));
+	}
+
+	[Fact]
+	public void InputResponse_OneWriteWithZeroedReservedFields()
+	{
+		CountingStream stream = new();
+		byte[] data = [.. Enumerable.Range(1, 64).Select(i => (byte)i)];
+		UsbIpProtocol.WriteReturnSubmit(stream, new UrbSubmit(42, 0, true, 4, 0, 64, 0, 0, 0, [], [], []), UrbResult.Ok(data));
+		byte[] expected = new byte[112];
+		expected[3] = 3;
+		expected[7] = 42;
+		expected[27] = 64;
+		data.CopyTo(expected, 48);
+		Assert.Equal(expected, stream.ToArray());
+		Assert.Equal(1, stream.Writes);
+	}
+
+	private sealed class CountingStream : MemoryStream
+	{
+		public int Writes { get; private set; }
+
+		public override void Write(ReadOnlySpan<byte> buffer)
+		{
+			Writes++;
+			base.Write(buffer);
+		}
+	}
+
+	[Fact]
 	public void ReturnSubmit_In_CarriesTheData()
 	{
 		MemoryStream stream = new();

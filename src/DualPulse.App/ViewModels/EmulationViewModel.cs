@@ -242,6 +242,8 @@ public sealed partial class EmulationViewModel : ObservableObject
 		StatusText = emulation.Status switch
 		{
 			EmulationStatus.Active => "Active",
+			EmulationStatus.Reconnecting => "Reconnecting",
+			EmulationStatus.Failed => "Failed. Toggle emulation to retry.",
 			EmulationStatus.DriverMissing when settings.Current.Emulation == PadKind.DualSense =>
 				backend.IsAvailableFor(PadKind.DualSense) ? "Couldn't start the virtual controller" : "usbip-win2 isn't installed",
 			EmulationStatus.DriverMissing => "Driver missing",

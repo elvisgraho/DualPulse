@@ -78,6 +78,7 @@ public sealed class PcControlServiceTests : IDisposable
 		pcControl.ActiveChanged += () => changed = true;
 
 		Report(Buttons.Ps | Buttons.Options);
+		Report(Buttons.Options);
 		Report(Buttons.None);
 		Report(Buttons.Cross);
 		Report(Buttons.None);

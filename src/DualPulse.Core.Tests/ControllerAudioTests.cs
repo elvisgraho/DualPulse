@@ -129,12 +129,18 @@ public sealed class ControllerAudioTests
 
 		speaker.Push(Tone(0.05), 48000, 2);
 		Assert.True(speaker.IsActive);
-		for (int i = 0; i < 50; i++)
+		// Windows can keep delivering silent blocks indefinitely after playback stops.
+		float[] silence = new float[1024 * 2];
+		for (int i = 0; i < 55; i++)
 		{
+			speaker.Push(silence, 48000, 2);
 			speaker.Next(opus);
 		}
 
 		Assert.False(speaker.IsActive);
+		Assert.Equal(0, speaker.Buffered);
+		speaker.Push(Tone(0.05), 48000, 2);
+		Assert.True(speaker.IsActive);
 	}
 
 	[Fact]

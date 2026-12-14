@@ -34,11 +34,13 @@ public sealed class PcControlService : IPcControlService, IHostedService, IDispo
 
 	private readonly PcControl control = new();
 
-	private readonly PcControlSwitch toggle = new();
+	private Action<InputSnapshot>? inputHandler;
 
 	private ControllerSession? watched;
 
-	private bool active;
+	private bool disposed;
+
+	private volatile bool active;
 
 	public PcControlService(IControllerService controller, ISettingsService settings, IPcOutput output, TimeProvider time)
 	{
@@ -66,18 +68,28 @@ public sealed class PcControlService : IPcControlService, IHostedService, IDispo
 		{
 			lock (gate)
 			{
-				if (active == value)
+				if (!SetActive(value))
 				{
 					return;
-				}
-				active = value;
-				if (!value)
-				{
-					control.Release(output);
 				}
 			}
 			ActiveChanged?.Invoke();
 		}
+	}
+
+	// Caller holds gate. Notify listeners only after releasing it.
+	private bool SetActive(bool value)
+	{
+		if (active == value)
+		{
+			return false;
+		}
+		active = value;
+		if (!value)
+		{
+			control.Release(output);
+		}
+		return true;
 	}
 
 	public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
@@ -90,30 +102,30 @@ public sealed class PcControlService : IPcControlService, IHostedService, IDispo
 
 	public void Dispose()
 	{
-		IsActive = false;
 		settings.Changed -= OnSettingsChanged;
 		controller.SessionStarted -= Watch;
 		controller.SessionEnded -= Unwatch;
 		lock (gate)
 		{
-			if (watched != null)
-			{
-				watched.InputReceived -= OnInput;
-				watched = null;
-			}
+			disposed = true;
+			Detach();
 		}
+		IsActive = false;
 	}
 
 	private void Watch(ControllerSession session)
 	{
 		lock (gate)
 		{
-			if (watched != null)
+			if (disposed || watched == session)
 			{
-				watched.InputReceived -= OnInput;
+				return;
 			}
+			Detach();
 			watched = session;
-			session.InputReceived += OnInput;
+			PcControlSwitch toggle = new();
+			inputHandler = snapshot => OnInput(session, toggle, snapshot);
+			session.InputReceived += inputHandler;
 		}
 	}
 
@@ -123,27 +135,44 @@ public sealed class PcControlService : IPcControlService, IHostedService, IDispo
 		{
 			if (watched == session)
 			{
-				session.InputReceived -= OnInput;
-				watched = null;
-				control.Release(output);
+				Detach();
 			}
 		}
 	}
 
-	// Read thread.
-	private void OnInput(InputSnapshot snapshot)
+	// Caller holds gate.
+	private void Detach()
 	{
-		if (toggle.Pressed(snapshot.Buttons))
+		if (watched != null)
 		{
-			IsActive = !IsActive;
-			return;
+			watched.InputReceived -= inputHandler;
+			watched = null;
+			inputHandler = null;
+			control.Release(output);
 		}
+	}
+
+	// Read thread.
+	private void OnInput(ControllerSession session, PcControlSwitch toggle, InputSnapshot snapshot)
+	{
+		bool changed;
 		lock (gate)
 		{
+			// A callback already in flight must not press a key again after Unwatch released it.
+			if (watched != session)
+			{
+				return;
+			}
+			changed = toggle.Pressed(snapshot.Buttons) && SetActive(!active);
+			// Include the activating chord so releasing PS first doesn't turn Options into a Windows key press.
 			if (active)
 			{
 				control.Process(snapshot, time.GetElapsedTime(start), output);
 			}
+		}
+		if (changed)
+		{
+			ActiveChanged?.Invoke();
 		}
 	}
 

@@ -68,6 +68,9 @@ public sealed class HidSharpTransport : IHidTransport, IDisposable
 	{
 		private readonly byte[] readBuffer = new byte[Math.Max(device.MaxInputLength, 1)];
 
+		// ControllerSession serializes writes from the output and audio threads.
+		private byte[] writeBuffer = new byte[device.MaxOutputLength];
+
 		public int Read(Span<byte> buffer, TimeSpan timeout)
 		{
 			stream.ReadTimeout = (int)timeout.TotalMilliseconds;
@@ -85,8 +88,12 @@ public sealed class HidSharpTransport : IHidTransport, IDisposable
 
 		public void Write(ReadOnlySpan<byte> report)
 		{
-			byte[] buffer = report.ToArray();
-			stream.Write(buffer, 0, buffer.Length);
+			if (report.Length > writeBuffer.Length)
+			{
+				writeBuffer = new byte[report.Length];
+			}
+			report.CopyTo(writeBuffer);
+			stream.Write(writeBuffer, 0, report.Length);
 		}
 
 		public void GetFeature(Span<byte> buffer)

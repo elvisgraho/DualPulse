@@ -170,7 +170,11 @@ public sealed class ControllerSession : IDisposable
 			return;
 		}
 		HapticMixer.SetRumble(large, small);
-		WakeHaptics();
+		// An active stream notices silence on its next tick. No need to start a thread to play silence.
+		if (large != 0 || small != 0)
+		{
+			WakeHaptics();
+		}
 	}
 
 	// What the haptics stream plays over Bluetooth: rumble (SetHapticRumble) plus pushed audio frames.
@@ -181,7 +185,13 @@ public sealed class ControllerSession : IDisposable
 	public SpeakerStream Speaker { get; } = new();
 
 	// Starts the audio lane if it is idle (after pushing speaker audio); ignored over USB.
-	public void WakeAudio() => WakeHaptics();
+	public void WakeAudio()
+	{
+		if (Speaker.IsActive)
+		{
+			WakeHaptics();
+		}
+	}
 
 	// Starts the haptics stream if it is idle (after pushing audio); ignored over USB.
 	public void WakeHaptics()
@@ -205,6 +215,10 @@ public sealed class ControllerSession : IDisposable
 	{
 		lock (outputGate)
 		{
+			if (stopRequested)
+			{
+				return;
+			}
 			output = change(output);
 			outputPending = true;
 		}
@@ -227,22 +241,22 @@ public sealed class ControllerSession : IDisposable
 
 	public void Stop(string reason)
 	{
-		if (stopRequested)
-		{
-			return;
-		}
-		logger.LogInformation("Stopping session {Path}: {Reason} ({Reports})", Device.Path, reason, ReportSummary());
 		// Leave the controller neutral (triggers released, motors still, lightbar off) instead of frozen in the last
 		// state: the writer sends this before it exits, and the connection closes once it has (or after a short wait).
 		lock (outputGate)
 		{
+			if (stopRequested)
+			{
+				return;
+			}
+			stopRequested = true;
 			output = OutputState.Default with { ImprovedRumble = output.ImprovedRumble };
 			outputPending = true;
 		}
-		stopRequested = true;
 		settleTimer?.Dispose();
 		hapticsSignal.Set();
 		writeSignal.Set();
+		logger.LogInformation("Stopping session {Path}: {Reason} ({Reports})", Device.Path, reason, ReportSummary());
 		if (connection != null && writing)
 		{
 			writerDone.Wait(FinalWriteTimeout);
@@ -274,7 +288,7 @@ public sealed class ControllerSession : IDisposable
 		byte audioCounter = 0;
 		while (!stopRequested)
 		{
-			hapticsSignal.WaitOne(500);
+			hapticsSignal.WaitOne();
 			if (stopRequested)
 			{
 				break;
@@ -321,6 +335,11 @@ public sealed class ControllerSession : IDisposable
 						}
 						if (!stream.Next(HapticMixer, time.GetElapsedTime(epoch), buffer))
 						{
+							// A capture block may start with silence and contain a short effect later on.
+							if (HapticMixer.Buffered > 0)
+							{
+								continue;
+							}
 							break;
 						}
 						length = HapticsReport.Length;
@@ -332,6 +351,10 @@ public sealed class ControllerSession : IDisposable
 					{
 						lock (writeLock)
 						{
+							if (stopRequested)
+							{
+								break;
+							}
 							hid.Write(buffer);
 						}
 						failing = false;
@@ -399,6 +422,10 @@ public sealed class ControllerSession : IDisposable
 			while (!stopRequested)
 			{
 				int length = hid.Read(buffer, ReadTimeout);
+				if (stopRequested)
+				{
+					break;
+				}
 				if (!DualSenseInputParser.TryParse(buffer.AsSpan(0, length), out InputSnapshot snapshot))
 				{
 					continue;
@@ -433,10 +460,20 @@ public sealed class ControllerSession : IDisposable
 		}
 		finally
 		{
-			reading = false;
-			stopRequested = true;
-			writeSignal.Set();
-			hid.Dispose();
+			// On an orderly stop, Stop owns the connection until the neutral report is written.
+			bool readerFailed;
+			lock (outputGate)
+			{
+				readerFailed = !stopRequested;
+				stopRequested = true;
+				reading = false;
+			}
+			if (readerFailed)
+			{
+				writeSignal.Set();
+				hapticsSignal.Set();
+				hid.Dispose();
+			}
 		}
 	}
 
@@ -446,10 +483,7 @@ public sealed class ControllerSession : IDisposable
 		byte[] buffer = new byte[Math.Max(Device.MaxOutputLength, OutputReportBuilder.BluetoothLength)];
 		byte sequence = 0;
 		bool failing = false;
-		// The trigger effects last sent: unchanged ones stay out of later reports (see OutputReportBuilder.Build).
-		byte[]? sentTriggers = null;
-		// The last report written carried a game's block: the next composed one resets what the game may have set.
-		bool gameWasDriving = false;
+		OutputState? sent = null;
 		// The motors ran in the last report written: the next one selects classic rumble too (to stop them at least).
 		bool motorsRan = false;
 		// Diagnostics: the first classic-rumble selection of the session is logged (it switches a DualSense's haptics off).
@@ -458,16 +492,13 @@ public sealed class ControllerSession : IDisposable
 		{
 			while (true)
 			{
-				bool stopping = stopRequested;
-				if (!stopping)
-				{
-					writeSignal.WaitOne(500);
-					stopping = stopRequested;
-				}
+				writeSignal.WaitOne();
+				bool stopping;
 				OutputState? state = null;
 				bool forceTriggers = false;
 				lock (outputGate)
 				{
+					stopping = stopRequested;
 					if (outputPending)
 					{
 						state = output;
@@ -478,12 +509,14 @@ public sealed class ControllerSession : IDisposable
 				}
 				if (state != null)
 				{
-					byte[] triggers = [.. state.RightTrigger.Bytes, .. state.LeftTrigger.Bytes];
-					// A game coming or going changes who has the triggers: DualPulse's go out again.
-					bool sendTriggers = forceTriggers || stopping || sentTriggers == null || gameWasDriving != (state.GameBlock != null)
-						|| !triggers.AsSpan().SequenceEqual(sentTriggers);
+					// The game can hand back the triggers while still driving the lights. Compare with the
+					// last successful write so a failed report doesn't lose that transition.
+					bool sendTriggers = forceTriggers || stopping || sent == null
+						|| GameTriggers(sent) != GameTriggers(state)
+						|| !state.RightTrigger.Bytes.SequenceEqual(sent.RightTrigger.Bytes)
+						|| !state.LeftTrigger.Bytes.SequenceEqual(sent.LeftTrigger.Bytes);
 					bool motorsRun = state.LeftMotor != 0 || state.RightMotor != 0;
-					int length = OutputReportBuilder.Build(state, Transport, sequence, layout, buffer, sendTriggers, resetPower: gameWasDriving && state.GameBlock == null,
+					int length = OutputReportBuilder.Build(state, Transport, sequence, layout, buffer, sendTriggers, resetPower: sent?.GameBlock != null && state.GameBlock == null,
 						motors: motorsRun || motorsRan);
 					sequence = (byte)((sequence + 1) & 0x0F);
 					// Windows expects writes of the device's full output report length (547 bytes over Bluetooth).
@@ -495,8 +528,7 @@ public sealed class ControllerSession : IDisposable
 						{
 							hid.Write(buffer.AsSpan(0, writeLength));
 						}
-						sentTriggers = triggers;
-						gameWasDriving = state.GameBlock != null;
+						sent = state;
 						if ((motorsRun || motorsRan) && !(Transport == Transport.Bluetooth && state.HapticsMode) && !rumbleSelectionLogged)
 						{
 							rumbleSelectionLogged = true;
@@ -537,6 +569,9 @@ public sealed class ControllerSession : IDisposable
 			writerDone.Set();
 		}
 	}
+
+	private static int? GameTriggers(OutputState state) =>
+		state.GameBlock is { Length: >= OutputState.CommonBlockLength } block ? block[0] & GameOutput.TriggerFlags : null;
 
 	private sealed class SnapshotBox(InputSnapshot value)
 	{

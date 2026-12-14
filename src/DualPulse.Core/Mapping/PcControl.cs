@@ -80,9 +80,6 @@ public sealed class PcControl
 
 	private bool switcherOpen;
 
-	// Cross or Circle already closed the switcher; ignore the rest of this L1 hold.
-	private bool switcherClosed;
-
 	public TouchpadMouse Touchpad { get; } = new();
 
 	public StickMouse Sticks { get; } = new();
@@ -105,6 +102,10 @@ public sealed class PcControl
 			{
 				Touchpad.Process(input, now, output);
 			}
+			else
+			{
+				Touchpad.Release(output);
+			}
 			Sticks.Process(input, now, output);
 			ProcessButtons(buttons, output);
 		}
@@ -114,11 +115,25 @@ public sealed class PcControl
 	// Lets go of every key and mouse button PC control is holding (when it is switched off).
 	public void Release(IPcOutput output)
 	{
+		CloseSwitcher(output);
+		ReleaseBaseControls(output);
+		previous = Buttons.None;
+		repeaters.Clear();
+	}
+
+	private void CloseSwitcher(IPcOutput output)
+	{
 		if (switcherOpen)
 		{
 			output.Key(PcKey.Alt, false);
 			switcherOpen = false;
 		}
+	}
+
+	private void ReleaseBaseControls(IPcOutput output)
+	{
+		Touchpad.Release(output);
+		Sticks.Reset();
 		foreach ((_, PcAction action) in held)
 		{
 			Send(action, false, output);
@@ -130,44 +145,33 @@ public sealed class PcControl
 	private bool ProcessWindowSwitcher(in InputSnapshot input, TimeSpan now, IPcOutput output)
 	{
 		Buttons buttons = input.Buttons;
-		if (!WindowSwitcherEnabled || (buttons & Buttons.Ps) != 0)
+		if (!WindowSwitcherEnabled || (buttons & Buttons.Ps) != 0 || (buttons & Buttons.L1) == 0)
 		{
+			CloseSwitcher(output);
 			return false;
 		}
-		if ((buttons & Buttons.L1) == 0)
-		{
-			if (switcherOpen)
-			{
-				output.Key(PcKey.Alt, false);
-			}
-			switcherOpen = false;
-			switcherClosed = false;
-			return false;
-		}
+		ReleaseBaseControls(output);
 		if (Pressed(buttons, Buttons.L1))
 		{
 			output.Key(PcKey.Alt, true);
 			Tap(PcKey.Tab, output);
 			switcherOpen = true;
-			switcherClosed = false;
 			repeaters.Clear();
 			return true;
 		}
-		if (!switcherOpen || switcherClosed)
+		if (!switcherOpen)
 		{
 			return true;
 		}
 		if (Pressed(buttons, Buttons.Cross))
 		{
-			output.Key(PcKey.Alt, false);
-			(switcherOpen, switcherClosed) = (false, true);
+			CloseSwitcher(output);
 			return true;
 		}
 		if (Pressed(buttons, Buttons.Circle))
 		{
 			Tap(PcKey.Escape, output);
-			output.Key(PcKey.Alt, false);
-			(switcherOpen, switcherClosed) = (false, true);
+			CloseSwitcher(output);
 			return true;
 		}
 		if (Pressed(buttons, Buttons.R1))
@@ -196,6 +200,7 @@ public sealed class PcControl
 		{
 			return false;
 		}
+		ReleaseBaseControls(output);
 		if (Pressed(buttons, Buttons.R1))
 		{
 			repeaters.Clear();
@@ -260,14 +265,15 @@ public sealed class PcControl
 				held.RemoveAt(i);
 			}
 		}
-		if (psHeld)
+		// A button pressed in a layer stays consumed until released, even if the modifier is released first.
+		Buttons pressed = current & ~previous;
+		if (psHeld || pressed == Buttons.None)
 		{
 			return;
 		}
 		foreach (Buttons button in ButtonOrder)
 		{
-			if ((current & button) != 0 && ButtonActions.TryGetValue(button, out PcAction action) && action != PcAction.None
-				&& !held.Exists(h => h.Button == button))
+			if ((pressed & button) != 0 && ButtonActions.TryGetValue(button, out PcAction action) && action != PcAction.None)
 			{
 				held.Add((button, action));
 				Send(action, true, output);

@@ -12,7 +12,9 @@ public enum EmulationStatus
 {
 	Off,
 	Active,
-	DriverMissing
+	DriverMissing,
+	Reconnecting,
+	Failed
 }
 
 public interface IEmulationService
@@ -29,7 +31,7 @@ public interface IEmulationService
 //   stays held, and unplugged only if no controller is back within PadGrace.
 // - Pads are plugged in and out on a worker (usbip attach/detach can take seconds), never under the lock or on the
 //   caller's thread; a result is taken only if it is still wanted (generation), otherwise unplugged again.
-// - A lost pad (Windows unplugged it) is recreated only after the emulation choice changes or a controller connects.
+// - Transient DualSense losses get a few delayed retries. A stable connection resets the retry budget.
 // - Game audio over Bluetooth goes into the session's haptics and speaker streams; over USB into the controller's own
 //   sound device (UsbAudioRoute), as a game would send it natively. A DualSense that has been on Bluetooth ignores that
 //   until it is switched off and on, so plugging it in from Bluetooth in DualSense mode shows a notice saying so.
@@ -109,7 +111,13 @@ public sealed class EmulationService : IEmulationService, IHostedService, IDispo
 
 	private int generation;
 
-	private bool retryBlocked;
+	private static readonly int[] RetrySeconds = [2, 5, 15];
+
+	private ITimer? retryTimer;
+
+	private int retryCount;
+
+	private bool failed;
 
 	private ITimer? parkTimer;
 
@@ -201,9 +209,7 @@ public sealed class EmulationService : IEmulationService, IHostedService, IDispo
 		{
 			disposed = true;
 			DropLease();
-			generation++;
-			driverTimer?.Dispose();
-			driverTimer = null;
+			ResetAttempts();
 		});
 		// Unplugging the pad is worth a short wait at shutdown; a hung usbip doesn't hold the app.
 		queue?.Dispose();
@@ -219,7 +225,7 @@ public sealed class EmulationService : IEmulationService, IHostedService, IDispo
 			bluetoothEnded = null;
 			// A session can end between being announced and reaching here; never bind a pad to a dead one.
 			session = started.IsReading ? started : null;
-			retryBlocked = false;
+			ResetAttempts();
 			if (kind == null && session != null)
 			{
 				logger.LogInformation("Emulation off (native mode)");
@@ -239,6 +245,7 @@ public sealed class EmulationService : IEmulationService, IHostedService, IDispo
 			if (session == ended)
 			{
 				session = null;
+				ResetAttempts();
 			}
 			if (ended.Transport == Transport.Bluetooth)
 			{
@@ -262,16 +269,12 @@ public sealed class EmulationService : IEmulationService, IHostedService, IDispo
 		sticks = Reshaping(current);
 		Update(() =>
 		{
-			if (kind != current.Emulation)
+			if (kind != current.Emulation || (kind == PadKind.DualSense && withSound != current.VirtualSoundDevice))
 			{
 				kind = current.Emulation;
-				retryBlocked = false;
+				ResetAttempts();
 			}
-			if (withSound != current.VirtualSoundDevice)
-			{
-				withSound = current.VirtualSoundDevice;
-				retryBlocked = false;
-			}
+			withSound = current.VirtualSoundDevice;
 		});
 	}
 
@@ -283,6 +286,20 @@ public sealed class EmulationService : IEmulationService, IHostedService, IDispo
 		{
 			change();
 			Reconcile();
+			if (padWork.Count == 0)
+			{
+				return;
+			}
+			// Publish in reconciliation order, before a competing update can shut down the queue.
+			if (queue != null)
+			{
+				foreach (Action item in padWork)
+				{
+					queue.Post(item);
+				}
+				padWork.Clear();
+				return;
+			}
 			work = [.. padWork];
 			padWork.Clear();
 		}
@@ -315,9 +332,13 @@ public sealed class EmulationService : IEmulationService, IHostedService, IDispo
 			{
 				SetStatus(EmulationStatus.Off);
 			}
-			else if (retryBlocked)
+			else if (retryTimer != null)
 			{
-				SetStatus(EmulationStatus.DriverMissing);
+				SetStatus(EmulationStatus.Reconnecting);
+			}
+			else if (failed)
+			{
+				SetStatus(EmulationStatus.Failed);
 			}
 			else if (!backend.IsAvailableFor(wanted))
 			{
@@ -337,7 +358,7 @@ public sealed class EmulationService : IEmulationService, IHostedService, IDispo
 			{
 				unavailableLogged = false;
 				// Not active until the pad exists (the audio features stand down only for a running virtual DualSense).
-				SetStatus(EmulationStatus.Off);
+				SetStatus(retryCount == 0 ? EmulationStatus.Off : EmulationStatus.Reconnecting);
 				if (creating != wanted)
 				{
 					creating = wanted;
@@ -398,11 +419,11 @@ public sealed class EmulationService : IEmulationService, IHostedService, IDispo
 			if (pad == null)
 			{
 				logger.LogWarning("Could not create a {Kind} pad: {Error}", padKind, error);
-				retryBlocked = true;
+				ScheduleRetry();
 				return;
 			}
 			taken = true;
-			Lease created = new(pad, padKind, new GameOutput()) { WithSound = sound };
+			Lease created = new(pad, padKind, new GameOutput()) { WithSound = sound, Started = time.GetTimestamp() };
 			if (pad is IDualSensePad dualSense)
 			{
 				created.Lost = () => OnPadLost(created);
@@ -416,7 +437,7 @@ public sealed class EmulationService : IEmulationService, IHostedService, IDispo
 					logger.LogWarning("The virtual DualSense was lost right after it was plugged in");
 					lease = created;
 					DropLease();
-					retryBlocked = true;
+					ScheduleRetry();
 					return;
 				}
 			}
@@ -439,10 +460,50 @@ public sealed class EmulationService : IEmulationService, IHostedService, IDispo
 			{
 				return;
 			}
-			logger.LogWarning("The virtual DualSense was lost (unplugged by the host)");
+			logger.LogWarning("The virtual DualSense was lost after {Seconds:0.0} s", time.GetElapsedTime(lost.Started).TotalSeconds);
 			DropLease();
-			retryBlocked = true;
+			if (time.GetElapsedTime(lost.Started) >= TimeSpan.FromMinutes(1))
+			{
+				retryCount = 0;
+			}
+			ScheduleRetry();
 		});
+	}
+
+	// Caller holds gate. Invalidate queued work as well as a callback already dispatched by a disposed timer.
+	private void ResetAttempts()
+	{
+		generation++;
+		creating = null;
+		retryTimer?.Dispose();
+		retryTimer = null;
+		retryCount = 0;
+		failed = false;
+		ClearDriverTimer();
+	}
+
+	private void ScheduleRetry()
+	{
+		if (disposed || session == null)
+		{
+			return;
+		}
+		if (kind != PadKind.DualSense || retryCount >= RetrySeconds.Length)
+		{
+			failed = true;
+			return;
+		}
+		int ticket = generation;
+		int seconds = RetrySeconds[retryCount++];
+		logger.LogInformation("Retrying virtual DualSense in {Seconds} s (attempt {Attempt})", seconds, retryCount);
+		retryTimer = time.CreateTimer(_ => Update(() =>
+		{
+			if (ticket == generation)
+			{
+				retryTimer?.Dispose();
+				retryTimer = null;
+			}
+		}), null, TimeSpan.FromSeconds(seconds), Timeout.InfiniteTimeSpan);
 	}
 
 	// Caller holds gate.
@@ -608,7 +669,16 @@ public sealed class EmulationService : IEmulationService, IHostedService, IDispo
 				}
 			}
 		};
-		Action<RumbleFeedback> gameRumble = feedback => rumble.SetGameRumble(feedback.Large, feedback.Small);
+		Action<RumbleFeedback> gameRumble = feedback =>
+		{
+			lock (state.Gate)
+			{
+				if (state.Active)
+				{
+					rumble.SetGameRumble(feedback.Large, feedback.Small);
+				}
+			}
+		};
 		bound.InputReceived += forward;
 		pad.Feedback += gameRumble;
 		Action? unhookGame = pad is IDualSensePad dualSense ? HookGame(bound, dualSense, leased, state) : null;
@@ -621,6 +691,7 @@ public sealed class EmulationService : IEmulationService, IHostedService, IDispo
 			lock (state.Gate)
 			{
 				state.Active = false;
+				rumble.SetGameRumble(0, 0);
 				unhookGame?.Invoke();
 				// Nothing stays held while no controller feeds the pad (a stick mid-push, PS held to switch off).
 				pad.Submit(last with { LeftX = 128, LeftY = 128, RightX = 128, RightY = 128, L2 = 0, R2 = 0, Buttons = Buttons.None, Touch0 = default, Touch1 = default });
@@ -645,7 +716,13 @@ public sealed class EmulationService : IEmulationService, IHostedService, IDispo
 		UsbAudioRoute? usbRoute = bound.Transport == Transport.Usb && usbAudio != null ? new UsbAudioRoute(usbAudio, time, logger) : null;
 		MicrophoneRoute? microphone = bound.Transport == Transport.Usb && usbAudio != null ? new MicrophoneRoute(usbAudio, pad, microphoneMonitor, settings, logger) : null;
 		// What the user lets the game set (lights, adaptive triggers); the rest stays theirs.
-		byte[] Allowed(byte[] block) => GameOutput.Without(block, lights: !settings.Current.GameLights, triggers: !settings.Current.GameTriggers);
+		byte[] Allowed(byte[] block)
+		{
+			AppSettings current = settings.Current;
+			return current.GameLights && current.GameTriggers
+				? block
+				: GameOutput.Without(block, lights: !current.GameLights, triggers: !current.GameTriggers);
+		}
 		if (game.Carried is { } carried)
 		{
 			bound.Apply(output => output with { GameBlock = Allowed(carried) });
@@ -745,7 +822,6 @@ public sealed class EmulationService : IEmulationService, IHostedService, IDispo
 			pad.Haptics -= hapticAudio;
 			pad.Speaker -= speakerAudio;
 			bound.Apply(current => current with { GameBlock = null });
-			rumble.SetGameRumble(0, 0);
 			usbRoute?.Close();
 			microphone?.Close();
 		};
@@ -757,7 +833,10 @@ public sealed class EmulationService : IEmulationService, IHostedService, IDispo
 	private sealed class MicrophoneRoute(IControllerUsbAudio audio, IDualSensePad pad, VirtualMicrophoneMonitor? monitor, ISettingsService settings,
 		ILogger logger)
 	{
-		private readonly MicrophoneProcessor processor = new();
+		// Capture disposal can wait for a callback. Keep callbacks independent of the lifetime lock.
+		private readonly object feedGate = new();
+
+		private MicrophoneProcessor? activeProcessor;
 
 		private readonly object gate = new();
 
@@ -771,7 +850,15 @@ public sealed class EmulationService : IEmulationService, IHostedService, IDispo
 		{
 			lock (gate)
 			{
-				wanted = open && !closed;
+				if (closed)
+				{
+					return;
+				}
+				wanted = open;
+				if (!open)
+				{
+					StopFeeding();
+				}
 			}
 			Task.Run(Apply);
 		}
@@ -780,21 +867,37 @@ public sealed class EmulationService : IEmulationService, IHostedService, IDispo
 		{
 			lock (gate)
 			{
-				closed = true;
 				wanted = false;
+				StopFeeding();
+				Apply();
+				closed = true;
 			}
-			Apply();
 		}
 
-		// Capture thread.
-		private void Feed(ReadOnlySpan<short> stereo)
+		private void StopFeeding()
 		{
-			MicrophoneSettings wanted = settings.Current.EffectiveMicrophone;
-			processor.LowCut = wanted.LowCut;
-			processor.NoiseGate = wanted.NoiseGate;
-			processor.GateThresholdDb = wanted.GateThresholdDb;
-			processor.BoostDb = wanted.BoostDb;
-			processor.Process(stereo, Output);
+			lock (feedGate)
+			{
+				activeProcessor = null;
+			}
+		}
+
+		// A late callback from a previous recording must not feed the new one.
+		private void Feed(MicrophoneProcessor processor, ReadOnlySpan<short> stereo)
+		{
+			lock (feedGate)
+			{
+				if (processor != activeProcessor)
+				{
+					return;
+				}
+				MicrophoneSettings current = settings.Current.EffectiveMicrophone;
+				processor.LowCut = current.LowCut;
+				processor.NoiseGate = current.NoiseGate;
+				processor.GateThresholdDb = current.GateThresholdDb;
+				processor.BoostDb = current.BoostDb;
+				processor.Process(stereo, Output);
+			}
 		}
 
 		private void Output(ReadOnlySpan<short> stereo)
@@ -826,22 +929,11 @@ public sealed class EmulationService : IEmulationService, IHostedService, IDispo
 		{
 			lock (gate)
 			{
-				if (wanted && capture == null)
+				if (closed)
 				{
-					try
-					{
-						capture = audio.OpenMicrophone(Feed);
-					}
-					catch (Exception error)
-					{
-						logger.LogWarning("Opening the controller's microphone failed: {Error}", error.Message);
-					}
-					monitor?.SetInUse(true);
-					logger.LogInformation(capture != null
-						? "Recording from the virtual DualSense: the controller's microphone feeds it"
-						: "Recording from the virtual DualSense, but the controller's microphone isn't there");
+					return;
 				}
-				else if (!wanted)
+				if (activeProcessor == null)
 				{
 					if (capture != null)
 					{
@@ -858,6 +950,31 @@ public sealed class EmulationService : IEmulationService, IHostedService, IDispo
 						logger.LogInformation("Recording from the virtual DualSense stopped: the controller's microphone is closed");
 					}
 					monitor?.SetInUse(false);
+				}
+				if (wanted && capture == null)
+				{
+					// The gate retains 30 ms of audio, so every recording needs fresh filter state.
+					MicrophoneProcessor processor = new();
+					lock (feedGate)
+					{
+						activeProcessor = processor;
+					}
+					try
+					{
+						capture = audio.OpenMicrophone(samples => Feed(processor, samples));
+					}
+					catch (Exception error)
+					{
+						logger.LogWarning("Opening the controller's microphone failed: {Error}", error.Message);
+					}
+					if (capture == null)
+					{
+						StopFeeding();
+					}
+					monitor?.SetInUse(true);
+					logger.LogInformation(capture != null
+						? "Recording from the virtual DualSense: the controller's microphone feeds it"
+						: "Recording from the virtual DualSense, but the controller's microphone isn't there");
 				}
 			}
 		}
@@ -942,8 +1059,7 @@ public sealed class EmulationService : IEmulationService, IHostedService, IDispo
 				{
 					// The device went away (unplugged): drop it; the next audio tries to open it again.
 					logger.LogWarning("Writing to the controller's own sound device failed: {Error}", error.Message);
-					stream.Dispose();
-					stream = null;
+					ReleaseStream();
 				}
 			}
 		}
@@ -956,9 +1072,22 @@ public sealed class EmulationService : IEmulationService, IHostedService, IDispo
 				if (stream != null)
 				{
 					logger.LogInformation("Controller's own sound device closed after {Seconds:0.0} s of game audio", written / 48000.0);
-					stream.Dispose();
-					stream = null;
+					ReleaseStream();
 				}
+			}
+		}
+
+		private void ReleaseStream()
+		{
+			IControllerAudioStream? previous = stream;
+			stream = null;
+			try
+			{
+				previous?.Dispose();
+			}
+			catch (Exception error)
+			{
+				logger.LogDebug(error, "Closing the controller's sound device failed");
 			}
 		}
 	}
@@ -980,6 +1109,8 @@ public sealed class EmulationService : IEmulationService, IHostedService, IDispo
 	// A plugged-in pad and the game's state on it; lives across sessions until unplugged.
 	private sealed class Lease(IVirtualPad pad, PadKind kind, GameOutput game)
 	{
+		public required long Started { get; init; }
+
 		public IVirtualPad Pad { get; } = pad;
 
 		public PadKind Kind { get; } = kind;

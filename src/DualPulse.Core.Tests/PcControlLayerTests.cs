@@ -103,6 +103,18 @@ public sealed class PcControlLayerTests
 	}
 
 	[Fact]
+	public void MediaLayer_ReleasesADrag_AndItsPlayButtonDoesNotAlsoPressEnter()
+	{
+		Report(Buttons.R2);
+		Report(Buttons.R1);
+		Report(Buttons.R1 | Buttons.Cross);
+		Report(Buttons.Cross);
+		Report(Buttons.None);
+
+		Assert.Equal(["Left down", "Left up", "PlayPause down", "PlayPause up"], output.Events);
+	}
+
+	[Fact]
 	public void MediaLayer_RightStickUp_StepsTheVolume()
 	{
 		Report(Buttons.R1);

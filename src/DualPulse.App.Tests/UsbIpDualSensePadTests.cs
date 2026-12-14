@@ -67,6 +67,8 @@ public sealed class UsbIpDualSensePadTests : IDisposable
 		attacher.Host!.Socket.Close();
 
 		await lost.Task.WaitAsync(TimeSpan.FromSeconds(5), Token);
+		pad.Dispose();
+		Assert.Empty(attacher.Detached);
 	}
 
 	[Fact]

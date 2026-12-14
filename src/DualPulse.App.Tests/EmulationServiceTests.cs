@@ -127,7 +127,7 @@ public sealed class EmulationServiceTests : IDisposable
 	}
 
 	[Fact]
-	public void Emulation_Feedback_SetsMotorsLargeFirst()
+	public void Emulation_Feedback_SetsMotorsLargeFirst_AndStopsWhenDisabled()
 	{
 		Connect();
 
@@ -135,6 +135,10 @@ public sealed class EmulationServiceTests : IDisposable
 
 		Assert.Equal(200, controller.Session!.Output.LeftMotor);
 		Assert.Equal(50, controller.Session.Output.RightMotor);
+
+		settings.Update(s => s with { Emulation = null });
+		Assert.Equal(0, controller.Session.Output.LeftMotor);
+		Assert.Equal(0, controller.Session.Output.RightMotor);
 	}
 
 	[Fact]
@@ -573,6 +577,42 @@ public sealed class EmulationServiceTests : IDisposable
 	}
 
 	[Fact]
+	public async Task ReopeningMicrophone_RejectsLateSamplesAndClearsGateDelay()
+	{
+		settings.Update(s => s with { Microphone = new MicrophoneSettings(NoiseGate: true, LowCut: false) });
+		FakeDualSensePad pad = await ConnectDualSenseOverUsbAsync();
+		pad.SetMicrophoneOpen(true);
+		TestReports.WaitUntil(() => usbAudio.Microphone != null);
+		FakeMicrophone old = usbAudio.Microphone!;
+		old.Feed(Enumerable.Repeat((short)8000, 4800).ToArray());
+		pad.SetMicrophoneOpen(false);
+		TestReports.WaitUntil(() => old.Disposed);
+		pad.MicrophoneWritten.Clear();
+		pad.SetMicrophoneOpen(true);
+		TestReports.WaitUntil(() => usbAudio.Microphone != old);
+		old.Feed([100, 100]);
+		Assert.Empty(pad.MicrophoneWritten);
+		usbAudio.Microphone!.Feed(new short[960]);
+		Assert.Equal(new short[960], pad.MicrophoneWritten);
+	}
+
+	[Fact]
+	public async Task UsbSoundDeviceFailsDuringClose_StillReleasesMicrophoneAndPad()
+	{
+		FakeDualSensePad pad = await ConnectDualSenseOverUsbAsync();
+		pad.SetMicrophoneOpen(true);
+		TestReports.WaitUntil(() => usbAudio.Microphone != null);
+		pad.SendSpeaker(GameQuad());
+		usbAudio.Stream!.FailToClose = true;
+
+		settings.Update(s => s with { Emulation = null });
+
+		Assert.True(usbAudio.Microphone!.Disposed);
+		Assert.True(pad.Disposed);
+		Assert.Equal(EmulationStatus.Off, emulation.Status);
+	}
+
+	[Fact]
 	public async Task OnUsb_RecordingStops_TheControllersMicrophoneIsClosed()
 	{
 		FakeDualSensePad pad = await ConnectDualSenseOverUsbAsync();
@@ -665,6 +705,8 @@ public sealed class EmulationServiceTests : IDisposable
 
 	private sealed class FakeUsbStream : IControllerAudioStream
 	{
+		public bool FailToClose { get; set; }
+
 		public List<short> Written { get; } = [];
 
 		public bool Disposed { get; private set; }
@@ -675,7 +717,14 @@ public sealed class EmulationServiceTests : IDisposable
 			Written.AddRange(samples);
 		}
 
-		public void Dispose() => Disposed = true;
+		public void Dispose()
+		{
+			Disposed = true;
+			if (FailToClose)
+			{
+				throw new System.Runtime.InteropServices.COMException("The device was removed.");
+			}
+		}
 	}
 
 	private async Task<(FakeDevice Device, FakeDualSensePad Pad)> ConnectDualSenseAsync()
@@ -796,13 +845,92 @@ public sealed class EmulationServiceTests : IDisposable
 		(_, FakeDualSensePad pad) = await ConnectDualSenseAsync();
 
 		pad.Lose();
-		Assert.Equal(EmulationStatus.DriverMissing, emulation.Status);
+		Assert.Equal(EmulationStatus.Reconnecting, emulation.Status);
 		Assert.True(pad.Disposed);
 		settings.Update(s => s with { Emulation = PadKind.Xbox360 });
 		settings.Update(s => s with { Emulation = PadKind.DualSense });
 
 		Assert.Equal(2, backend.CreatedDualSense.Count);
 		Assert.Equal(EmulationStatus.Active, emulation.Status);
+	}
+
+	[Fact]
+	public async Task LostPad_RetriesWithoutAReplug_AndForwardsNewInput()
+	{
+		(FakeDevice device, FakeDualSensePad pad) = await ConnectDualSenseAsync();
+		pad.Lose();
+		settings.Update(s => s with { StartMinimized = true });
+		time.Advance(TimeSpan.FromMilliseconds(1999));
+		Assert.Single(backend.CreatedDualSense);
+		time.Advance(TimeSpan.FromMilliseconds(1));
+
+		Assert.Equal(EmulationStatus.Active, emulation.Status);
+		Assert.Equal(2, backend.CreatedDualSense.Count);
+		device.Latest.Feed(TestReports.Fixture("cross-bt"));
+		TestReports.WaitUntil(() => backend.CreatedDualSense[1].LastSubmitted?.Buttons.HasFlag(Buttons.Cross) == true);
+	}
+
+	[Fact]
+	public async Task RepeatedImmediateLoss_StopsAfterThreeRetries_UntilUserRestartsEmulation()
+	{
+		backend.CreateLost = true;
+		await ConnectDualSenseAsync();
+		foreach (int seconds in new[] { 2, 5, 15 })
+		{
+			Assert.Equal(EmulationStatus.Reconnecting, emulation.Status);
+			time.Advance(TimeSpan.FromSeconds(seconds));
+		}
+		time.Advance(TimeSpan.FromMinutes(2));
+		Assert.Equal(4, backend.CreatedDualSense.Count);
+		Assert.All(backend.CreatedDualSense, pad => Assert.True(pad.Disposed));
+		Assert.Equal(EmulationStatus.Failed, emulation.Status);
+
+		backend.CreateLost = false;
+		settings.Update(s => s with { Emulation = null });
+		settings.Update(s => s with { Emulation = PadKind.DualSense });
+		Assert.Equal(EmulationStatus.Active, emulation.Status);
+	}
+
+	[Fact]
+	public async Task Retry_AttachFailureThenStablePad_ResetsBackoff()
+	{
+		(_, FakeDualSensePad pad) = await ConnectDualSenseAsync();
+		pad.Lose();
+		backend.IsAvailable = false; // DualSense is discoverable but creation throws.
+		time.Advance(TimeSpan.FromSeconds(2));
+		Assert.Equal(EmulationStatus.Reconnecting, emulation.Status);
+		backend.IsAvailable = true;
+		time.Advance(TimeSpan.FromSeconds(5));
+		Assert.Equal(EmulationStatus.Active, emulation.Status);
+		time.Advance(TimeSpan.FromMinutes(1));
+		backend.CreatedDualSense[^1].Lose();
+		time.Advance(TimeSpan.FromSeconds(2));
+		Assert.Equal(3, backend.CreatedDualSense.Count);
+		Assert.Equal(EmulationStatus.Active, emulation.Status);
+	}
+
+	[Theory]
+	[InlineData("off")]
+	[InlineData("disconnect")]
+	[InlineData("dispose")]
+	public async Task PendingRetry_CancelledWhenNoLongerWanted(string reason)
+	{
+		(FakeDevice device, FakeDualSensePad pad) = await ConnectDualSenseAsync();
+		pad.Lose();
+		switch (reason)
+		{
+		case "off":
+			settings.Update(s => s with { Emulation = null });
+			break;
+		case "disconnect":
+			transport.Remove(device);
+			break;
+		case "dispose":
+			emulation.Dispose();
+			break;
+		}
+		time.Advance(TimeSpan.FromMinutes(1));
+		Assert.Single(backend.CreatedDualSense);
 	}
 
 	[Fact]
@@ -903,7 +1031,7 @@ public sealed class EmulationServiceTests : IDisposable
 
 		(_, _) = await ConnectDualSenseAsync();
 
-		Assert.Equal(EmulationStatus.DriverMissing, emulation.Status);
+		Assert.Equal(EmulationStatus.Reconnecting, emulation.Status);
 		Assert.True(backend.CreatedDualSense[^1].Disposed);
 	}
 
@@ -921,6 +1049,21 @@ public sealed class EmulationServiceTests : IDisposable
 		settings.Update(s => s with { StartMinimized = false });
 
 		Assert.Single(log.Entries, e => e.Message.StartsWith("Emulation unavailable", StringComparison.Ordinal));
+	}
+
+	[Fact]
+	public async Task DisablingEmulation_CancelsQueuedCreationBeforeItTouchesTheDriver()
+	{
+		Queue<Action> pending = [];
+		FakePadBackend queuedBackend = new();
+		using EmulationService queued = new(controller, queuedBackend, settings, rumble, NullLogger<EmulationService>.Instance,
+			time: time, padWorker: pending.Enqueue);
+		await ConnectDualSenseAsync();
+		Assert.Single(pending);
+		settings.Update(s => s with { Emulation = null });
+		pending.Dequeue()();
+		Assert.Empty(queuedBackend.Options);
+		Assert.Equal(EmulationStatus.Off, queued.Status);
 	}
 
 	[Fact]
@@ -1202,7 +1345,7 @@ public sealed class EmulationServiceTests : IDisposable
 
 		pad.Lose();
 
-		TestReports.WaitUntil(() => emulation.Status == EmulationStatus.DriverMissing);
+		TestReports.WaitUntil(() => emulation.Status == EmulationStatus.Reconnecting);
 		Assert.Null(controller.Session!.Output.GameBlock);
 		Assert.True(pad.Disposed);
 	}

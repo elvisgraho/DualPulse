@@ -65,8 +65,8 @@ public sealed class UsbIpDualSensePad : IDualSensePad
 		{
 			if (!disposed)
 			{
-				logger.LogWarning("The virtual DualSense was unplugged by the host");
-				IsLost = true;
+				lost = true;
+				logger.LogWarning("The virtual DualSense USB/IP connection ended");
 				Lost?.Invoke();
 			}
 		};
@@ -96,7 +96,9 @@ public sealed class UsbIpDualSensePad : IDualSensePad
 
 	public event Action? Lost;
 
-	public bool IsLost { get; private set; }
+	private volatile bool lost;
+
+	public bool IsLost => lost;
 
 	// Blocks until the attacher has plugged the device in; throws UsbIpException (serving nothing) when it can't.
 	// withSound false: the controller alone, without the sound device (games then send no haptics or speaker sound).
@@ -108,8 +110,9 @@ public sealed class UsbIpDualSensePad : IDualSensePad
 		server.Add(device);
 		// The host can let go before the pad exists to notice (Lost); such a pad would look plugged in with nothing behind it.
 		bool released = false;
-		Action<string> watch = _ => released = true;
+		Action<string> watch = _ => Volatile.Write(ref released, true);
 		server.Released += watch;
+		server.TransferFailed += error => logger.LogWarning("Virtual DualSense USB/IP transfer failed: {Error}", error.Message);
 		int? handle = null;
 		try
 		{
@@ -117,7 +120,7 @@ public sealed class UsbIpDualSensePad : IDualSensePad
 			handle = attacher.Attach(server.Port, BusId);
 			UsbIpDualSensePad pad = new(attacher, server, device, handle.Value, logger);
 			server.Released -= watch;
-			if (released)
+			if (Volatile.Read(ref released))
 			{
 				throw new UsbIpException("The host let go of the virtual DualSense right after plugging it in.");
 			}
@@ -168,7 +171,11 @@ public sealed class UsbIpDualSensePad : IDualSensePad
 		}
 		try
 		{
-			attacher.Detach(handle);
+			// A released --once attachment no longer owns its hub port. It may already have been reused.
+			if (!IsLost)
+			{
+				attacher.Detach(handle);
+			}
 		}
 		catch (UsbIpException error)
 		{

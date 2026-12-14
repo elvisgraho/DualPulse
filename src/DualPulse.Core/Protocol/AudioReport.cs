@@ -161,13 +161,14 @@ public sealed class SpeakerStream
 		{
 			lock (gate)
 			{
-				return heardSound && silentReports < IdleAfterReports;
+				return heardSound;
 			}
 		}
 	}
 
 	public void Push(ReadOnlySpan<float> interleaved, int sampleRate, int channels)
 	{
+		ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sampleRate);
 		channels = Math.Max(1, channels);
 		lock (gate)
 		{
@@ -183,6 +184,10 @@ public sealed class SpeakerStream
 			{
 				(float Left, float Right) current = (interleaved[i], interleaved[channels > 1 ? i + 1 : i]);
 				sound |= Math.Abs(current.Left) > SoundThreshold || Math.Abs(current.Right) > SoundThreshold;
+				if (!heardSound && !sound)
+				{
+					continue;
+				}
 				while (position <= 1)
 				{
 					float t = (float)position;
@@ -218,7 +223,6 @@ public sealed class SpeakerStream
 					underruns++;
 				}
 				playing = false;
-				silentReports++;
 			}
 			for (int half = 0; half < 2; half++)
 			{
@@ -235,6 +239,14 @@ public sealed class SpeakerStream
 					frame[2 * i + 1] = ToPcm(right);
 				}
 				Encode(opus.Slice(half * AudioReport.OpusFrameLength, AudioReport.OpusFrameLength));
+			}
+			// A continuous feed of zeros fills the buffer just like sound. Only audible input resets the timer.
+			if (heardSound && ++silentReports >= IdleAfterReports)
+			{
+				heardSound = playing = false;
+				head = count = 0;
+				previous = default;
+				position = 0;
 			}
 		}
 		return audio;

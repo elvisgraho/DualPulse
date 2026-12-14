@@ -23,6 +23,10 @@ public sealed class ControllerAudioService : IHostedService, IDisposable
 
 	private ISystemAudioSource? source;
 
+	private AudioBlock? forward;
+
+	private bool disposed;
+
 	private string? sourceDevice;
 
 	private ControllerSession? watched;
@@ -67,6 +71,7 @@ public sealed class ControllerAudioService : IHostedService, IDisposable
 		controller.SessionChanged -= Update;
 		lock (gate)
 		{
+			disposed = true;
 			StopCapture();
 			Watch(null);
 		}
@@ -78,13 +83,16 @@ public sealed class ControllerAudioService : IHostedService, IDisposable
 
 	private void Update()
 	{
-		ControllerAudioSettings audio = settings.Current.EffectiveAudio;
-		ControllerSession? session = controller.Session;
-		bool wanted = audio.Enabled && session?.Transport == Transport.Bluetooth && !VirtualDualSenseActive.In(settings, emulation);
 		lock (gate)
 		{
+			if (disposed)
+			{
+				return;
+			}
+			ControllerAudioSettings audio = settings.Current.EffectiveAudio;
+			ControllerSession? session = controller.Session;
 			Watch(session);
-			if (!wanted)
+			if (!audio.Enabled || session?.Transport != Transport.Bluetooth || VirtualDualSenseActive.In(settings, emulation))
 			{
 				StopCapture();
 				if (session != null && session.Output.AudioOutput != AudioOutput.Off)
@@ -97,7 +105,13 @@ public sealed class ControllerAudioService : IHostedService, IDisposable
 			{
 				StopCapture();
 				ISystemAudioSource created = sources.Create(audio.DeviceId);
-				created.Blocks += OnBlock;
+				// Closing the source may wait for this callback. It must not lock gate or read a replacement session.
+				forward = samples =>
+				{
+					session.Speaker.Push(samples, created.SampleRate, created.Channels);
+					session.WakeAudio();
+				};
+				created.Blocks += forward;
 				feeding = session;
 				source = created;
 				sourceDevice = audio.DeviceId;
@@ -106,7 +120,7 @@ public sealed class ControllerAudioService : IHostedService, IDisposable
 					StopCapture();
 				}
 			}
-			ApplyPath(session!, audio);
+			ApplyPath(session, audio);
 		}
 	}
 
@@ -131,9 +145,10 @@ public sealed class ControllerAudioService : IHostedService, IDisposable
 	{
 		if (source != null)
 		{
-			source.Blocks -= OnBlock;
+			source.Blocks -= forward;
 			source.Dispose();
 		}
+		forward = null;
 		source = null;
 		sourceDevice = null;
 		feeding = null;
@@ -173,23 +188,5 @@ public sealed class ControllerAudioService : IHostedService, IDisposable
 				ApplyPath(session, settings.Current.EffectiveAudio);
 			}
 		}
-	}
-
-	// Capture thread.
-	private void OnBlock(ReadOnlySpan<float> interleaved)
-	{
-		ControllerSession? session;
-		ISystemAudioSource? current;
-		lock (gate)
-		{
-			session = feeding;
-			current = source;
-		}
-		if (session == null || current == null)
-		{
-			return;
-		}
-		session.Speaker.Push(interleaved, current.SampleRate, current.Channels);
-		session.WakeAudio();
 	}
 }

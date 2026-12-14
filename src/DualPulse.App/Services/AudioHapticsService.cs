@@ -20,6 +20,11 @@ public sealed class AudioHapticsService : IHostedService, IDisposable
 
 	private readonly object gate = new();
 
+	// Stop can wait for the capture thread. Its callback must never wait for the service lock.
+	private readonly object playbackGate = new();
+
+	private bool disposed;
+
 	private ControllerSession? feeding;
 
 	private HapticsAudioConverter? converter;
@@ -75,6 +80,7 @@ public sealed class AudioHapticsService : IHostedService, IDisposable
 		controller.SessionChanged -= Update;
 		lock (gate)
 		{
+			disposed = true;
 			StopFeeding();
 		}
 	}
@@ -85,13 +91,17 @@ public sealed class AudioHapticsService : IHostedService, IDisposable
 
 	private void Update()
 	{
-		RumbleSettings rumble = settings.Current.EffectiveRumble;
-		ControllerSession? session = controller.Session;
-		bool overBluetooth = session?.Transport == Transport.Bluetooth && rumble.BluetoothHaptics;
-		bool overCable = session?.Transport == Transport.Usb && usbAudio != null;
-		bool wanted = rumble.AudioHaptics && (overBluetooth || overCable) && !VirtualDualSenseActive.In(settings, emulation);
 		lock (gate)
 		{
+			if (disposed)
+			{
+				return;
+			}
+			RumbleSettings rumble = settings.Current.EffectiveRumble;
+			ControllerSession? session = controller.Session;
+			bool overBluetooth = session?.Transport == Transport.Bluetooth && rumble.BluetoothHaptics;
+			bool overCable = session?.Transport == Transport.Usb && usbAudio != null;
+			bool wanted = rumble.AudioHaptics && (overBluetooth || overCable) && !VirtualDualSenseActive.In(settings, emulation);
 			if (!wanted)
 			{
 				StopFeeding();
@@ -104,11 +114,14 @@ public sealed class AudioHapticsService : IHostedService, IDisposable
 				{
 					return;
 				}
-				converter = new HapticsAudioConverter(source.SampleRate, source.Channels);
+			}
+			lock (playbackGate)
+			{
+				converter ??= new HapticsAudioConverter(source.SampleRate, source.Channels);
+				converter.Intensity = rumble.AudioHapticsIntensity;
+				converter.Style = rumble.AudioHapticsStyle;
 				feeding = session;
 			}
-			converter!.Intensity = rumble.AudioHapticsIntensity;
-			converter.Style = rumble.AudioHapticsStyle;
 		}
 	}
 
@@ -119,59 +132,49 @@ public sealed class AudioHapticsService : IHostedService, IDisposable
 		{
 			source.Stop();
 		}
-		feeding = null;
-		converter = null;
-		usbStream?.Dispose();
-		usbStream = null;
-		usbOpenTried = NeverTried;
+		lock (playbackGate)
+		{
+			feeding = null;
+			converter = null;
+			usbStream?.Dispose();
+			usbStream = null;
+			usbOpenTried = NeverTried;
+		}
 	}
 
 	// Capture thread.
 	private void OnBlock(ReadOnlySpan<float> interleaved)
 	{
-		ControllerSession? session;
-		HapticsAudioConverter? current;
-		lock (gate)
+		lock (playbackGate)
 		{
-			session = feeding;
-			current = converter;
+			if (feeding == null || converter == null)
+			{
+				return;
+			}
+			if (feeding.Transport == Transport.Usb)
+			{
+				PlayOnCable(interleaved, converter);
+				return;
+			}
+			converter.Process(interleaved, feeding.HapticMixer);
+			feeding.WakeHaptics();
 		}
-		if (session == null || current == null)
-		{
-			return;
-		}
-		if (session.Transport == Transport.Usb)
-		{
-			PlayOnCable(interleaved, current);
-			return;
-		}
-		current.Process(interleaved, session.HapticMixer);
-		session.WakeHaptics();
 	}
 
-	// Capture thread.
+	// Capture thread, under playbackGate.
 	private void PlayOnCable(ReadOnlySpan<float> interleaved, HapticsAudioConverter current)
 	{
-		IControllerAudioStream? stream;
-		lock (gate)
+		if (usbStream == null && usbAudio != null && Environment.TickCount64 - usbOpenTried >= 1000)
 		{
-			if (usbStream == null && usbAudio != null && Environment.TickCount64 - usbOpenTried >= 1000)
-			{
-				usbOpenTried = Environment.TickCount64;
-				usbStream = usbAudio.Open();
-			}
-			stream = usbStream;
+			usbOpenTried = Environment.TickCount64;
+			usbStream = usbAudio.Open();
 		}
-		if (stream == null)
+		if (usbStream == null)
 		{
 			return;
 		}
 		current.Process(interleaved, usbFrames.Push);
-		short[] samples = usbFrames.Drain();
-		if (samples.Length > 0)
-		{
-			stream.Write(samples, UsbHapticsStream.ChannelCount);
-		}
+		usbFrames.WriteTo(usbStream);
 	}
 }
 

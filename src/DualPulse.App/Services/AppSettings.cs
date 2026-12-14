@@ -162,6 +162,11 @@ public sealed record AppSettings(
 {
 	public static readonly Rgb AccentLightbar = new(0xC9, 0xA8, 0x6A);
 
+	// Audio callbacks read these immutable defaults on every block.
+	private static readonly MicrophoneSettings DefaultMicrophone = new();
+
+	private static readonly RumbleSettings DefaultRumble = new();
+
 	[JsonIgnore]
 	public PowerSettings EffectivePower => Power ?? new PowerSettings();
 
@@ -181,7 +186,7 @@ public sealed record AppSettings(
 	public ControllerAudioSettings EffectiveAudio => Audio ?? new ControllerAudioSettings();
 
 	[JsonIgnore]
-	public MicrophoneSettings EffectiveMicrophone => Microphone ?? new MicrophoneSettings();
+	public MicrophoneSettings EffectiveMicrophone => Microphone ?? DefaultMicrophone;
 
 	[JsonIgnore]
 	public IReadOnlyList<GameProfile> EffectiveProfiles => Profiles ?? [];
@@ -193,7 +198,7 @@ public sealed record AppSettings(
 	public ModServerSettings EffectiveModServer => ModServer ?? new ModServerSettings();
 
 	[JsonIgnore]
-	public RumbleSettings EffectiveRumble => Rumble ?? new RumbleSettings();
+	public RumbleSettings EffectiveRumble => Rumble ?? DefaultRumble;
 
 	// Settings saved before the Triggers page existed only have TriggerPreset.
 	[JsonIgnore]

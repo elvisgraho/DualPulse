@@ -25,10 +25,18 @@ needs a USB/IP driver to plug it in: **usbip-win2**. Nothing else has to be inst
    This plugs in the virtual DualSense the way the app does. It plays a 440 Hz tone to its speaker endpoint, then
    unplugs it. Expected: `audio transfers` around 300 and `peak` around 9830 (the tone's 0.3 level), `lost False`.
    For more detail, `DualPulse.Probe usbip-dualsense 14 --tone --trace` logs every control request.
-2. In DualPulse, on the Emulation page, set **What games see** to **DualSense**. Status should read Active. It reads
-   "usbip-win2 isn't installed" without the driver, or "Couldn't plug in the virtual DualSense" when attaching fails
-   (the log says why). Start a game with native DualSense support over Bluetooth. Check triggers, lights, haptics and
-   speaker.
+2. In DualPulse, on the Emulation page, set **What games see** to **DualSense**. Status should read **Active**.
+   Start a game with native DualSense support over Bluetooth. Check triggers, lights, haptics and speaker.
+
+## If the virtual controller disconnects
+
+When the real controller is still connected, **Reconnecting** means DualPulse will try to attach the virtual
+controller again. It waits 2 seconds before the first retry, then 5 seconds and 15 seconds before the next two.
+A minute of stable emulation resets the retry count. Switching modes or unplugging the real controller cancels
+pending retries.
+
+If all three attempts fail, check the latest log in `%LOCALAPPDATA%\DualPulse\logs` and turn emulation off and
+back on to retry. If the driver is missing, DualPulse checks for it every 5 seconds while a controller is connected.
 
 ## How it works
 

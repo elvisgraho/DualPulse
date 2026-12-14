@@ -44,6 +44,18 @@ public sealed class TouchpadMouse
 
 	public double Speed { get; set; } = 0.6;
 
+	// Cancel the gesture without turning a short interrupted touch into a tap.
+	internal void Release(IPcOutput output)
+	{
+		if (pressed)
+		{
+			output.MouseButton(pressedButton, false);
+			pressed = false;
+		}
+		previousCount = 0;
+		pendingX = pendingY = pendingScroll = 0;
+	}
+
 	public void Process(in InputSnapshot input, TimeSpan now, IPcOutput output)
 	{
 		bool press = (input.Buttons & Buttons.Touchpad) != 0;

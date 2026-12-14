@@ -6,22 +6,18 @@ public sealed record ButtonRemap(Buttons From, Buttons To)
 {
 	public static Buttons Apply(Buttons pressed, IReadOnlyList<ButtonRemap> remaps)
 	{
-		if (remaps.Count == 0)
+		// Keep targets separate so swaps work regardless of order. Avoid boxing an enumerator per report.
+		Buttons removed = Buttons.None;
+		Buttons added = Buttons.None;
+		for (int i = 0; i < remaps.Count; i++)
 		{
-			return pressed;
-		}
-		Buttons result = pressed;
-		foreach (ButtonRemap remap in remaps)
-		{
-			result &= ~remap.From;
-		}
-		foreach (ButtonRemap remap in remaps)
-		{
+			ButtonRemap remap = remaps[i];
+			removed |= remap.From;
 			if ((pressed & remap.From) != 0)
 			{
-				result |= remap.To;
+				added |= remap.To;
 			}
 		}
-		return result;
+		return (pressed & ~removed) | added;
 	}
 }

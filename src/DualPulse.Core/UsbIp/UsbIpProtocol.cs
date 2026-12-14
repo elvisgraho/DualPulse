@@ -72,7 +72,7 @@ public static class UsbIpProtocol
 
 	private const uint ReturnUnlink = 4;
 
-	private const int HeaderLength = 48;
+	internal const int HeaderLength = 48;
 
 	private const int DeviceRecordLength = 312;
 
@@ -122,9 +122,12 @@ public static class UsbIpProtocol
 	}
 
 	// The next submit or unlink, or null when the host has closed the connection.
-	public static async ValueTask<UrbCommand?> ReadCommandAsync(Stream stream, CancellationToken cancellationToken)
+	public static ValueTask<UrbCommand?> ReadCommandAsync(Stream stream, CancellationToken cancellationToken) =>
+		ReadCommandAsync(stream, new byte[HeaderLength], cancellationToken);
+
+	// Each connection reads one command at a time. Only the setup bytes need to outlive its header.
+	internal static async ValueTask<UrbCommand?> ReadCommandAsync(Stream stream, byte[] header, CancellationToken cancellationToken)
 	{
-		byte[] header = new byte[HeaderLength];
 		if (!await ReadFullyAsync(stream, header, cancellationToken).ConfigureAwait(false))
 		{
 			return null;
@@ -147,7 +150,12 @@ public static class UsbIpProtocol
 		int startFrame = BinaryPrimitives.ReadInt32BigEndian(header.AsSpan(28));
 		int packets = BinaryPrimitives.ReadInt32BigEndian(header.AsSpan(32));
 		int interval = BinaryPrimitives.ReadInt32BigEndian(header.AsSpan(36));
-		byte[] setup = header[40..48];
+		// Far above a DualSense audio block. Bound sizes before allocating or multiplying packet counts.
+		if (length is < 0 or > 1_048_576 || packets is < -1 or > 1024)
+		{
+			throw new InvalidDataException($"Invalid USB/IP transfer size ({length} bytes, {packets} packets).");
+		}
+		byte[] setup = endpoint == 0 ? header[40..48] : [];
 		byte[] data = [];
 		if (!@in && length > 0)
 		{
@@ -167,9 +175,17 @@ public static class UsbIpProtocol
 				return null;
 			}
 			iso = new (int, int)[packets];
+			int previousEnd = 0;
 			for (int i = 0; i < packets; i++)
 			{
-				iso[i] = (BinaryPrimitives.ReadInt32BigEndian(descriptors.AsSpan(i * 16)), BinaryPrimitives.ReadInt32BigEndian(descriptors.AsSpan(i * 16 + 4)));
+				int offset = BinaryPrimitives.ReadInt32BigEndian(descriptors.AsSpan(i * 16));
+				int size = BinaryPrimitives.ReadInt32BigEndian(descriptors.AsSpan(i * 16 + 4));
+				if (offset < previousEnd || size < 0 || size > length - offset)
+				{
+					throw new InvalidDataException("Invalid USB/IP audio packet range.");
+				}
+				iso[i] = (offset, size);
+				previousEnd = offset + size;
 			}
 		}
 		return new UrbSubmit(seqnum, deviceId, @in, endpoint, flags, length, startFrame, Math.Max(packets, 0), interval, setup, data, iso);
@@ -179,21 +195,29 @@ public static class UsbIpProtocol
 	// the whole buffer, packet after packet), unless the result gives each IN packet's length (Data packed).
 	public static void WriteReturnSubmit(Stream stream, UrbSubmit submit, UrbResult result)
 	{
-		byte[] data = submit.In ? result.Data : [];
+		byte[] data = submit.In && result.Status == 0 ? result.Data : [];
 		int[]? lengths = submit.In && submit.IsIsochronous && result.Status == 0 ? result.IsoActualLengths : null;
 		int actual = submit.IsIsochronous
 			? (result.Status == 0 ? lengths?.Sum() ?? submit.IsoPackets.Sum(p => p.Length) : 0)
 			: (submit.In ? data.Length : (result.Status == 0 ? submit.Data.Length : 0));
-		byte[] header = new byte[HeaderLength];
+		// A full DualSense input report fits beside its header in a single socket write.
+		Span<byte> response = stackalloc byte[HeaderLength + 64];
+		Span<byte> header = response[..HeaderLength];
+		header.Clear();
 		BinaryPrimitives.WriteUInt32BigEndian(header, ReturnSubmit);
-		BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(4), submit.Seqnum);
-		BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(20), result.Status);
-		BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(24), actual);
-		BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(28), result.StartFrame ?? submit.StartFrame);
-		BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(32), submit.IsIsochronous ? submit.IsoPackets.Length : 0);
-		stream.Write(header);
-		if (submit.In && data.Length > 0 && result.Status == 0)
+		BinaryPrimitives.WriteUInt32BigEndian(header[4..], submit.Seqnum);
+		BinaryPrimitives.WriteInt32BigEndian(header[20..], result.Status);
+		BinaryPrimitives.WriteInt32BigEndian(header[24..], actual);
+		BinaryPrimitives.WriteInt32BigEndian(header[28..], result.StartFrame ?? submit.StartFrame);
+		BinaryPrimitives.WriteInt32BigEndian(header[32..], submit.IsIsochronous ? submit.IsoPackets.Length : 0);
+		if (data.Length <= 64)
 		{
+			data.CopyTo(response[HeaderLength..]);
+			stream.Write(response[..(HeaderLength + data.Length)]);
+		}
+		else
+		{
+			stream.Write(header);
 			stream.Write(data);
 		}
 		if (submit.IsIsochronous)

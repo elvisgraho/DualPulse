@@ -31,6 +31,12 @@ public sealed class StickMouse
 
 	public bool ScrollEnabled { get; set; } = true;
 
+	internal void Reset()
+	{
+		previous = null;
+		pendingX = pendingY = pendingScroll = 0;
+	}
+
 	public void Process(in InputSnapshot input, TimeSpan now, IPcOutput output)
 	{
 		double seconds = previous is { } last ? Math.Min((now - last).TotalSeconds, MaxStep.TotalSeconds) : 0;

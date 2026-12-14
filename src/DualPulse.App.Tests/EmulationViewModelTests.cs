@@ -52,6 +52,8 @@ public sealed class EmulationViewModelTests
 
 	[Theory]
 	[InlineData(EmulationStatus.Active, "Active")]
+	[InlineData(EmulationStatus.Reconnecting, "Reconnecting")]
+	[InlineData(EmulationStatus.Failed, "Failed. Toggle emulation to retry.")]
 	[InlineData(EmulationStatus.Off, "Off")]
 	[InlineData(EmulationStatus.DriverMissing, "Driver missing")]
 	public void Emulation_StatusText(EmulationStatus status, string text)

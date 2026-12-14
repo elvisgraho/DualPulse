@@ -57,7 +57,10 @@ public sealed class GameOutputMonitorTests
 		GameOutputMonitor monitor = new(logger, time, speaker);
 		monitor.Output(Block(0x0C));
 		monitor.Output(Block(0x0C));
-		speaker.Push(new float[2 * 48000 * 3 / 10], 48000, 2);
+		// An idle speaker ignores silence. Overfill it with audible samples to exercise the drop counter.
+		float[] samples = new float[2 * 48000 * 3 / 10];
+		Array.Fill(samples, 0.25f);
+		speaker.Push(samples, 48000, 2);
 
 		monitor.Haptics([3000]);
 		time.Advance(TimeSpan.FromSeconds(5));

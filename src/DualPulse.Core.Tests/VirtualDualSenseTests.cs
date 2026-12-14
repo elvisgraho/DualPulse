@@ -233,6 +233,63 @@ public sealed class VirtualDualSenseTests
 	}
 
 	[Fact]
+	public void GameAudio_SkipsPaddingBetweenPackets()
+	{
+		List<short> rear = [];
+		pacedDevice.Haptics += (samples, _) => rear.AddRange(samples.ToArray());
+		byte[] pcm = [1,0,2,0,3,0,4,0, 99,0,99,0,99,0,99,0, 5,0,6,0,7,0,8,0];
+		pacedDevice.Submit(new UrbSubmit(++seqnum, 0, false, 1, 0, 24, 0, 2, 1, [], pcm, [(0, 8), (16, 8)]), _ => { });
+		time.Advance(TimeSpan.FromMilliseconds(2));
+		Assert.Equal<short>([3, 4, 7, 8], rear);
+	}
+
+	[Fact]
+	public void Detached_DiscardsOldInputAndStopsRecording()
+	{
+		List<bool> changes = [];
+		device.MicrophoneOpened += changes.Add;
+		Run(Control(0x01, 11, 1, 2, 0));
+		device.WriteMicrophone([4, 5]);
+		device.SetInput(new byte[64]);
+		device.Detached();
+		Assert.Equal([true, false], changes);
+		Assert.Equal(0, device.MicrophoneStats.BufferedFrames);
+		UrbResult? input = null;
+		device.Submit(InputTransfer(), r => input = r);
+		Assert.Null(input);
+	}
+
+	[Fact]
+	public void Microphone_WrappedBufferKeepsNewestStereoFrames()
+	{
+		short[] samples = [.. Enumerable.Range(1, 7000).Select(i => (short)i)];
+		pacedDevice.WriteMicrophone(samples.AsSpan(0, 5500));
+		pacedDevice.WriteMicrophone(samples.AsSpan(5500, 600));
+		Assert.Equal(170L, pacedDevice.MicrophoneStats.DroppedFrames);
+		List<short> played = [];
+		for (int i = 0; i < 6; i++)
+		{
+			pacedDevice.Submit(MicTransfer(10, 196), r => played.AddRange(Samples(r)));
+			time.Advance(TimeSpan.FromMilliseconds(10));
+		}
+		Assert.Equal(samples[340..6100], played);
+	}
+
+	[Fact]
+	public void Microphone_OversizedWriteDropsOldestFramesAndIgnoresPartialFrame()
+	{
+		short[] samples = [.. Enumerable.Range(1, 6001).Select(i => (short)i)];
+		pacedDevice.WriteMicrophone([1, 2]);
+		pacedDevice.WriteMicrophone(samples);
+		Assert.Equal(121L, pacedDevice.MicrophoneStats.DroppedFrames);
+		Assert.Equal(2880, pacedDevice.MicrophoneStats.BufferedFrames);
+		UrbResult? result = null;
+		pacedDevice.Submit(MicTransfer(10, 196), r => result = r);
+		time.Advance(TimeSpan.FromMilliseconds(10));
+		Assert.Equal(samples[240..1200], Samples(result!));
+	}
+
+	[Fact]
 	public void GameAudio_CompletesAtTheFrameRate_WithConsecutiveStartFrames()
 	{
 		// Windows queues several 10 ms transfers; each must take its 10 frames, or the host races ahead and resets the pipe.
@@ -381,6 +438,24 @@ public sealed class VirtualDualSenseTests
 		short[] samples = new short[result.Data.Length / 2];
 		Buffer.BlockCopy(result.Data, 0, samples, 0, result.Data.Length);
 		return samples;
+	}
+
+	[Fact]
+	public void Microphone_DiscardsSamplesThatArriveDuringOrAfterClose()
+	{
+		device.MicrophoneOpened += open =>
+		{
+			if (!open)
+			{
+				device.WriteMicrophone([1, 2]);
+			}
+		};
+		Run(Control(0x01, 11, 1, 2, 0));
+		Run(Control(0x01, 11, 0, 2, 0));
+		Assert.Equal(0, device.MicrophoneStats.BufferedFrames);
+		device.WriteMicrophone([3, 4]);
+		Run(Control(0x01, 11, 1, 2, 0));
+		Assert.Equal(0, device.MicrophoneStats.BufferedFrames);
 	}
 
 	[Fact]

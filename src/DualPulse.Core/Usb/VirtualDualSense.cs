@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -136,18 +137,29 @@ public sealed class VirtualDualSense : IUsbIpDevice
 
 	public void WriteMicrophone(ReadOnlySpan<short> stereo)
 	{
+		// Keep whole stereo frames, even if a capture block ends with an incomplete frame.
+		stereo = stereo[..(stereo.Length & ~1)];
 		lock (microphone)
 		{
-			foreach (short sample in stereo)
+			if (stereo.Length >= microphone.Length)
 			{
-				if (microphoneCount == microphone.Length)
-				{
-					microphoneStart = (microphoneStart + 2) % microphone.Length;
-					microphoneCount -= 2;
-					microphoneDropped++;
-				}
-				microphone[(microphoneStart + microphoneCount) % microphone.Length] = sample;
-				microphoneCount++;
+				microphoneDropped += (microphoneCount + (long)stereo.Length - microphone.Length) / 2;
+				stereo[^microphone.Length..].CopyTo(microphone);
+				microphoneStart = 0;
+				microphoneCount = microphone.Length;
+				return;
+			}
+			int end = (microphoneStart + microphoneCount) % microphone.Length;
+			int first = Math.Min(stereo.Length, microphone.Length - end);
+			stereo[..first].CopyTo(microphone.AsSpan(end));
+			stereo[first..].CopyTo(microphone);
+			microphoneCount += stereo.Length;
+			if (microphoneCount > microphone.Length)
+			{
+				int excess = microphoneCount - microphone.Length;
+				microphoneDropped += excess / 2;
+				microphoneStart = (microphoneStart + excess) % microphone.Length;
+				microphoneCount = microphone.Length;
 			}
 		}
 	}
@@ -155,8 +167,14 @@ public sealed class VirtualDualSense : IUsbIpDevice
 	// One transfer's worth: 48 frames per packet (fewer if the host leaves less room), packed, with their lengths.
 	private UrbResult MicrophoneTransfer(UrbSubmit urb)
 	{
-		int[] lengths = [.. urb.IsoPackets.Select(p => Math.Min(MicrophoneFramesPerPacket, p.Length / 4) * 4)];
-		byte[] data = new byte[lengths.Sum()];
+		int[] lengths = new int[urb.IsoPackets.Length];
+		int bytes = 0;
+		for (int i = 0; i < lengths.Length; i++)
+		{
+			lengths[i] = Math.Min(MicrophoneFramesPerPacket, urb.IsoPackets[i].Length / 4) * 4;
+			bytes += lengths[i];
+		}
+		byte[] data = new byte[bytes];
 		Span<short> samples = MemoryMarshal.Cast<byte, short>(data.AsSpan());
 		lock (microphone)
 		{
@@ -169,10 +187,9 @@ public sealed class VirtualDualSense : IUsbIpDevice
 			{
 				microphonePrimed = false;
 			}
-			for (int i = 0; i < take; i++)
-			{
-				samples[i] = microphone[(microphoneStart + i) % microphone.Length];
-			}
+			int first = Math.Min(take, microphone.Length - microphoneStart);
+			microphone.AsSpan(microphoneStart, first).CopyTo(samples);
+			microphone.AsSpan(0, take - first).CopyTo(samples[first..]);
 			microphoneStart = (microphoneStart + take) % microphone.Length;
 			microphoneCount -= take;
 			microphoneShort += (samples.Length - take) / 2;
@@ -275,6 +292,8 @@ public sealed class VirtualDualSense : IUsbIpDevice
 		lock (gate)
 		{
 			pendingInput.Clear();
+			freshInput = false;
+			latestInput = NeutralInput();
 			foreach (ITimer timer in pendingIsochronous.Values)
 			{
 				timer.Dispose();
@@ -287,6 +306,7 @@ public sealed class VirtualDualSense : IUsbIpDevice
 				TimerResolution.End();
 			}
 		}
+		SetConfiguration();
 	}
 
 	private void SubmitInput(UrbSubmit urb, Action<UrbResult> complete)
@@ -355,22 +375,47 @@ public sealed class VirtualDualSense : IUsbIpDevice
 
 	private void RaiseAudio(UrbSubmit urb)
 	{
-		int length = urb.IsoPackets.Length > 0 ? Math.Min(urb.Data.Length, urb.IsoPackets.Sum(p => p.Length)) : urb.Data.Length;
-		ReadOnlySpan<short> samples = MemoryMarshal.Cast<byte, short>(urb.Data.AsSpan(0, length & ~7));
+		// Some hosts leave padding between packets. Keep the usual contiguous case in one block.
+		int length = 0;
+		foreach ((int offset, int size) in urb.IsoPackets)
+		{
+			if (offset != length)
+			{
+				foreach ((int start, int count) in urb.IsoPackets)
+				{
+					RaiseFrames(urb.Data.AsSpan(start, count));
+				}
+				return;
+			}
+			length += size;
+		}
+		RaiseFrames(urb.IsIsochronous ? urb.Data.AsSpan(0, length) : urb.Data);
+	}
+
+	private void RaiseFrames(ReadOnlySpan<byte> data)
+	{
+		ReadOnlySpan<short> samples = MemoryMarshal.Cast<byte, short>(data[..(data.Length & ~7)]);
 		if (samples.Length == 0)
 		{
 			return;
 		}
 		Speaker?.Invoke(samples, 4);
-		if (Haptics != null)
+		if (Haptics is { } haptics)
 		{
-			short[] rear = new short[samples.Length / 2];
-			for (int frame = 0; frame < samples.Length / 4; frame++)
+			short[] rear = ArrayPool<short>.Shared.Rent(samples.Length / 2);
+			try
 			{
-				rear[2 * frame] = samples[4 * frame + 2];
-				rear[2 * frame + 1] = samples[4 * frame + 3];
+				for (int frame = 0; frame < samples.Length / 4; frame++)
+				{
+					rear[2 * frame] = samples[4 * frame + 2];
+					rear[2 * frame + 1] = samples[4 * frame + 3];
+				}
+				haptics(rear.AsSpan(0, samples.Length / 2), 2);
 			}
-			Haptics(rear, 2);
+			finally
+			{
+				ArrayPool<short>.Shared.Return(rear);
+			}
 		}
 	}
 
@@ -478,12 +523,7 @@ public sealed class VirtualDualSense : IUsbIpDevice
 		}
 		if (recording)
 		{
-			lock (microphone)
-			{
-				microphoneCount = 0;
-				microphonePrimed = false;
-			}
-			MicrophoneOpened?.Invoke(false);
+			ChangeRecording(false);
 		}
 		return [];
 	}
@@ -498,17 +538,28 @@ public sealed class VirtualDualSense : IUsbIpDevice
 		}
 		if (changed && index == DualSenseUsbDescriptors.MicrophoneInterface)
 		{
-			if (value == 0)
-			{
-				lock (microphone)
-				{
-					microphoneCount = 0;
-					microphonePrimed = false;
-				}
-			}
-			MicrophoneOpened?.Invoke(value != 0);
+			ChangeRecording(value != 0);
 		}
 		return [];
+	}
+
+	private void ChangeRecording(bool open)
+	{
+		// Stop the producer before flushing. On open, discard anything written during the gap.
+		if (!open)
+		{
+			MicrophoneOpened?.Invoke(false);
+		}
+		lock (microphone)
+		{
+			microphoneStart = 0;
+			microphoneCount = 0;
+			microphonePrimed = false;
+		}
+		if (open)
+		{
+			MicrophoneOpened?.Invoke(true);
+		}
 	}
 
 	private byte[] GetReport(ushort value)

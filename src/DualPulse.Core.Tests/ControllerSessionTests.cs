@@ -260,6 +260,29 @@ public sealed class ControllerSessionTests : IDisposable
 	}
 
 	[Fact]
+	public void Session_RestoresOwnTriggers_WhenGameKeepsOnlyTheLights()
+	{
+		FakeDevice device = transport.Add(FakeHidTransport.UsbPath);
+		ControllerSession s = StartSession(device);
+		byte[] game = new byte[OutputState.CommonBlockLength];
+		game[0] = 0x04;
+		game[1] = 0x04;
+		game[10] = 0x26;
+		game[44] = 7;
+		s.Apply(state => state with { GameBlock = game });
+		TestReports.WaitUntil(() => device.Latest.Writes.Any(w => w[1 + 10] == 0x26));
+
+		int before = device.Latest.Writes.Count;
+		s.Apply(state => state with { GameBlock = GameOutput.Without(game, lights: false, triggers: true) });
+		TestReports.WaitUntil(() => device.Latest.Writes.Count > before);
+
+		byte[] restored = device.Latest.Writes[^1];
+		Assert.Equal(0x04, restored[1] & 0x04);
+		Assert.Equal(0x05, restored[1 + 10]);
+		Assert.Equal(7, restored[1 + 44]);
+	}
+
+	[Fact]
 	public void Session_AppliesTriggerChanges_WhileAGameOnlySetsTheLights()
 	{
 		FakeDevice device = transport.Add(FakeHidTransport.UsbPath);
